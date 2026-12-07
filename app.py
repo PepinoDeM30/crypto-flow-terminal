@@ -32,8 +32,15 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Kompaktní mobilní stylování (čisté karty, čitelné fonty, minimum zbytečných mezer)
-st.markdown(
+
+def render_html(html: str) -> None:
+    """Odstraní odsazení a prázdné řádky, aby Streamlit nikdy nevykreslil HTML jako kód."""
+    clean = "\n".join(line.strip() for line in html.splitlines() if line.strip())
+    st.markdown(clean, unsafe_allow_html=True)
+
+
+# Kompaktní mobilní stylování
+render_html(
     """
     <style>
     .block-container {
@@ -121,8 +128,7 @@ st.markdown(
         border-bottom: none;
     }
     </style>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
 
@@ -220,7 +226,10 @@ def _paginate_candles(inst_id: str, bar: str, target_rows: int) -> pd.DataFrame:
 
 
 def _paginate_taker_volume(inst_type: str, period: str, target_rows: int) -> pd.DataFrame:
-    """OKX /api/v5/rubik/stat/taker-volume vrací [ts, sellVol, buyVol] v USD."""
+    """
+    OKX /api/v5/rubik/stat/taker-volume vrací [ts, sellVol, buyVol].
+    CONTRACTS vrací objem v USD, SPOT vrací objem přímo v BTC.
+    """
     rows = []
     end = None
     for _ in range(3):
@@ -239,12 +248,12 @@ def _paginate_taker_volume(inst_type: str, period: str, target_rows: int) -> pd.
             break
 
     if not rows:
-        return pd.DataFrame(columns=["key_dt", "delta_usd"])
+        return pd.DataFrame(columns=["key_dt", "delta_raw"])
 
     df = pd.DataFrame(rows).iloc[:, :3]
-    df.columns = ["ts", "sell_usd", "buy_usd"]
+    df.columns = ["ts", "sell_vol", "buy_vol"]
     df["ts"] = df["ts"].astype(np.int64)
-    df["delta_usd"] = df["buy_usd"].astype(float) - df["sell_usd"].astype(float)
+    df["delta_raw"] = df["buy_vol"].astype(float) - df["sell_vol"].astype(float)
     df = df.drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
     dt_utc = pd.to_datetime(df["ts"], unit="ms", utc=True)
 
@@ -253,7 +262,7 @@ def _paginate_taker_volume(inst_type: str, period: str, target_rows: int) -> pd.
     else:
         df["key_dt"] = dt_utc.dt.floor("h")
 
-    return df.groupby("key_dt", as_index=False)["delta_usd"].sum()
+    return df.groupby("key_dt", as_index=False)["delta_raw"].sum()
 
 
 def _paginate_oi_history(period: str, target_rows: int) -> pd.DataFrame:
@@ -293,8 +302,8 @@ def load_orderflow_datasets(live_oi_btc: float) -> tuple[pd.DataFrame, pd.DataFr
     # 1H data (48 hodin pro 1H, 24H a doplnění dnešního neuzavřeného dne)
     c_1h = _paginate_candles("BTC-USDT-SWAP", "1H", 48)
     c_1h["key_dt"] = c_1h["dt"].dt.floor("h")
-    p_1h = _paginate_taker_volume("CONTRACTS", "1H", 72).rename(columns={"delta_usd": "perp_delta_usd"})
-    s_1h = _paginate_taker_volume("SPOT", "1H", 72).rename(columns={"delta_usd": "spot_delta_usd"})
+    p_1h = _paginate_taker_volume("CONTRACTS", "1H", 72).rename(columns={"delta_raw": "perp_delta_usd"})
+    s_1h = _paginate_taker_volume("SPOT", "1H", 72).rename(columns={"delta_raw": "spot_btc"})
     o_1h = _paginate_oi_history("1H", 72)
 
     df_1h = (
@@ -303,12 +312,12 @@ def load_orderflow_datasets(live_oi_btc: float) -> tuple[pd.DataFrame, pd.DataFr
         .merge(o_1h, on="key_dt", how="left")
     )
     df_1h["perp_delta_usd"] = df_1h["perp_delta_usd"].fillna(0.0)
-    df_1h["spot_delta_usd"] = df_1h["spot_delta_usd"].fillna(0.0)
+    df_1h["spot_btc"] = df_1h["spot_btc"].fillna(0.0)
     if live_oi_btc > 0 and not df_1h.empty:
         df_1h.loc[df_1h.index[-1], "oi_btc"] = live_oi_btc
     df_1h["oi_btc"] = df_1h["oi_btc"].ffill().bfill()
+    # CONTRACTS je v USD -> přepočet na BTC; SPOT už je od OKX přímo v BTC
     df_1h["perp_btc"] = np.where(df_1h["close"] > 0, df_1h["perp_delta_usd"] / df_1h["close"], 0.0)
-    df_1h["spot_btc"] = np.where(df_1h["close"] > 0, df_1h["spot_delta_usd"] / df_1h["close"], 0.0)
     df_1h["oi_chg_btc"] = df_1h["oi_btc"].diff().fillna(0.0)
     df_1h["chg_pct"] = (df_1h["close"] - df_1h["open"]) / df_1h["open"] * 100.0
     df_1h["dt_local"] = df_1h["key_dt"].dt.tz_convert("Europe/Prague")
@@ -316,8 +325,8 @@ def load_orderflow_datasets(live_oi_btc: float) -> tuple[pd.DataFrame, pd.DataFr
     # 1D data (90 dní pro 1D, 7D, 30D a týdenní 1W agregaci)
     c_1d = _paginate_candles("BTC-USDT-SWAP", "1Dutc", 90)
     c_1d["key_dt"] = c_1d["dt"].dt.floor("D")
-    p_1d = _paginate_taker_volume("CONTRACTS", "1D", 100).rename(columns={"delta_usd": "perp_delta_usd"})
-    s_1d = _paginate_taker_volume("SPOT", "1D", 100).rename(columns={"delta_usd": "spot_delta_usd"})
+    p_1d = _paginate_taker_volume("CONTRACTS", "1D", 100).rename(columns={"delta_raw": "perp_delta_usd"})
+    s_1d = _paginate_taker_volume("SPOT", "1D", 100).rename(columns={"delta_raw": "spot_btc"})
     o_1d = _paginate_oi_history("1Dutc", 100)
 
     df_1d = (
@@ -326,22 +335,21 @@ def load_orderflow_datasets(live_oi_btc: float) -> tuple[pd.DataFrame, pd.DataFr
         .merge(o_1d, on="key_dt", how="left")
     )
 
-    # Doplnění dnešního živého dne z 1H dat, pokud ještě není uzavřený v 1D rubik statistikách
+    # Doplnění dnešního živého dne z 1H dat, pokud ještě není v 1D rubik statistikách
     if not df_1d.empty and not df_1h.empty:
         today_utc = df_1d["key_dt"].iloc[-1]
         today_1h = df_1h[df_1h["key_dt"] >= today_utc]
         if pd.isna(df_1d["perp_delta_usd"].iloc[-1]) and not today_1h.empty:
             df_1d.loc[df_1d.index[-1], "perp_delta_usd"] = today_1h["perp_delta_usd"].sum()
-        if pd.isna(df_1d["spot_delta_usd"].iloc[-1]) and not today_1h.empty:
-            df_1d.loc[df_1d.index[-1], "spot_delta_usd"] = today_1h["spot_delta_usd"].sum()
+        if pd.isna(df_1d["spot_btc"].iloc[-1]) and not today_1h.empty:
+            df_1d.loc[df_1d.index[-1], "spot_btc"] = today_1h["spot_btc"].sum()
         if live_oi_btc > 0:
             df_1d.loc[df_1d.index[-1], "oi_btc"] = live_oi_btc
 
     df_1d["perp_delta_usd"] = df_1d["perp_delta_usd"].fillna(0.0)
-    df_1d["spot_delta_usd"] = df_1d["spot_delta_usd"].fillna(0.0)
+    df_1d["spot_btc"] = df_1d["spot_btc"].fillna(0.0)
     df_1d["oi_btc"] = df_1d["oi_btc"].ffill().bfill()
     df_1d["perp_btc"] = np.where(df_1d["close"] > 0, df_1d["perp_delta_usd"] / df_1d["close"], 0.0)
-    df_1d["spot_btc"] = np.where(df_1d["close"] > 0, df_1d["spot_delta_usd"] / df_1d["close"], 0.0)
     df_1d["oi_chg_btc"] = df_1d["oi_btc"].diff().fillna(0.0)
     df_1d["chg_pct"] = (df_1d["close"] - df_1d["open"]) / df_1d["open"] * 100.0
     df_1d["dt_local"] = df_1d["key_dt"].dt.tz_convert("Europe/Prague")
@@ -448,16 +456,22 @@ def compute_portfolio(port: dict, btc_usd: float, usd_czk: float) -> dict:
 
 
 def fmt_czk(val: float, signed: bool = False) -> str:
+    if abs(val) < 0.5:
+        val = 0.0
     sign = "+" if (signed and val > 0) else ""
     return f"{sign}{val:,.0f} Kč".replace(",", " ")
 
 
 def fmt_usd(val: float, dec: int = 0, signed: bool = False) -> str:
+    if dec == 0 and abs(val) < 0.5:
+        val = 0.0
     sign = "+" if (signed and val > 0) else ""
     return f"{sign}${val:,.{dec}f}".replace(",", " ")
 
 
 def fmt_btc_signed(val: float, dec: int = 0) -> str:
+    if dec == 0 and abs(val) < 0.5:
+        return "0"
     sign = "+" if val > 0 else ""
     return f"{sign}{val:,.{dec}f}".replace(",", " ")
 
@@ -492,7 +506,7 @@ pf = compute_portfolio(st.session_state["portfolio"], live["spot_price"], usd_cz
 
 # --- 1. CENA BTC (USD) ---
 chg_cls = cls_sign(live["chg_24h_pct"])
-st.markdown(
+render_html(
     f"""
     <div class="card">
         <div class="muted">BTC / USDT (OKX Spot) • {live['updated_at']}</div>
@@ -508,18 +522,16 @@ st.markdown(
             Perp: <b>{fmt_usd(live['perp_price'], 1)}</b>
         </div>
     </div>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
 # --- 2. OKX ORDERFLOW (PERP CVD, SPOT CVD, OI V BTC) ---
-st.markdown(
+render_html(
     f"""
     <div class="sec-title">
         OKX Orderflow (BTC) &nbsp;•&nbsp; Aktuální OI: {live['oi_btc']:,.0f} BTC
     </div>
-    """.replace(",", " "),
-    unsafe_allow_html=True,
+    """.replace(",", " ")
 )
 
 windows = [
@@ -532,18 +544,14 @@ windows = [
 rows_html = []
 for lbl, w in windows:
     rows_html.append(
-        f"""
-        <tr>
-            <td><b>{lbl}</b></td>
-            <td class="{cls_sign(w['px_pct'])}">{w['px_pct']:+.2f}%</td>
-            <td class="{cls_sign(w['perp_btc'])}">{fmt_btc_signed(w['perp_btc'], 0)}</td>
-            <td class="{cls_sign(w['spot_btc'])}">{fmt_btc_signed(w['spot_btc'], 0)}</td>
-            <td class="{cls_sign(w['oi_chg'])}">{fmt_btc_signed(w['oi_chg'], 0)}</td>
-        </tr>
-        """
+        f'<tr><td><b>{lbl}</b></td>'
+        f'<td class="{cls_sign(w["px_pct"])}">{w["px_pct"]:+.2f}%</td>'
+        f'<td class="{cls_sign(w["perp_btc"])}">{fmt_btc_signed(w["perp_btc"], 0)}</td>'
+        f'<td class="{cls_sign(w["spot_btc"])}">{fmt_btc_signed(w["spot_btc"], 0)}</td>'
+        f'<td class="{cls_sign(w["oi_chg"])}">{fmt_btc_signed(w["oi_chg"], 0)}</td></tr>'
     )
 
-st.markdown(
+render_html(
     f"""
     <div class="card" style="padding:0.65rem 0.8rem;">
         <table class="of-table">
@@ -557,12 +565,11 @@ st.markdown(
                 </tr>
             </thead>
             <tbody>
-                {''.join(rows_html)}
+                {"".join(rows_html)}
             </tbody>
         </table>
     </div>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
 with st.expander("📅 Daily (1D) — posledních 14 dní"):
@@ -608,13 +615,10 @@ with st.expander("⏱️ Exekuční (1H) — posledních 12 hodin"):
     st.dataframe(h_table, use_container_width=True, hide_index=True)
 
 # --- 3. MOJE BTC PORTFOLIO ---
-st.markdown(
-    f'<div class="sec-title">Moje BTC Portfolio &nbsp;•&nbsp; USD/CZK: {usd_czk:.2f} Kč</div>',
-    unsafe_allow_html=True,
-)
+render_html(f'<div class="sec-title">Moje BTC Portfolio &nbsp;•&nbsp; USD/CZK: {usd_czk:.2f} Kč</div>')
 
 pnl_cls = cls_sign(pf["pnl_czk"])
-st.markdown(
+render_html(
     f"""
     <div class="grid-2">
         <div class="kpi">
@@ -638,8 +642,7 @@ st.markdown(
             <div class="kpi-sub muted">vs. trh {fmt_usd(live['spot_price'] - pf['avg_usd'], 0, signed=True)}</div>
         </div>
     </div>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
 # Přidání dokupu z mobilu
