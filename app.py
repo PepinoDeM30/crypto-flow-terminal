@@ -1,19 +1,20 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import os
-from datetime import datetime
 import requests
 import streamlit as st
 
 # ==============================================================================
-# KONFIGURACE APLIKACE (MOBILE-FIRST | PORTFOLIO 2027 — BTC + AKCIE)
+# KONFIGURACE APLIKACE (MOBILE-FIRST | PORTFOLIO — BTC + AKCIE)
 # ==============================================================================
-APP_TITLE = "Portfolio 2027"
+APP_TITLE = "Portfolio"
 OKX_BASES = ["https://www.okx.com", "https://aws.okx.com"]
+BYBIT_BASES = ["https://api.bybit.com", "https://api.bytick.com"]
 BANNER_CANDIDATES = ["banner.png", "banner.jpg", "banner.jpeg", "banner.webp"]
 
-# Pevná část mimo OKX (Trezor) — neměnná
-TREZOR_BTC = 0.0395
-TREZOR_INVESTED_CZK = 53000.0
+# Pevná část BTC mimo OKX — neměnná
+FIXED_BTC = 0.0395
+FIXED_BTC_INVESTED_CZK = 53000.0
 
 st.set_page_config(
     page_title=APP_TITLE,
@@ -30,7 +31,7 @@ def render_html(html: str) -> None:
 
 
 # ==============================================================================
-# TMAVÝ FINTECH STYL (MOBILE-FIRST, OPRAVENÝ HORNÍ OKRAJ PRO MOBIL)
+# TMAVÝ FINTECH STYL (MOBILE-FIRST)
 # ==============================================================================
 render_html(
     """
@@ -47,27 +48,29 @@ render_html(
     .block-container {
         padding-top: 3.6rem !important;
         padding-bottom: 2.5rem !important;
-        padding-left: 0.9rem !important;
-        padding-right: 0.9rem !important;
+        padding-left: 0.85rem !important;
+        padding-right: 0.85rem !important;
         max-width: 640px !important;
     }
 
-    /* Hero banner (podporuje vlastní 3D obrázek banner.png / banner.jpg z GitHubu) */
+    /* Hero banner — vycentrovaný žlutý nadpis uprostřed + podpora 3D obrázku */
     .hero-wrap {
         position: relative;
         border-radius: 18px;
         overflow: hidden;
         border: 1px solid rgba(148, 163, 184, 0.16);
         margin-bottom: 0.85rem;
-        min-height: 138px;
+        min-height: 136px;
         background:
-            radial-gradient(circle at 85% 20%, rgba(245, 158, 11, 0.26), transparent 52%),
-            radial-gradient(circle at 15% 85%, rgba(56, 189, 248, 0.18), transparent 55%),
+            radial-gradient(circle at 80% 25%, rgba(245, 158, 11, 0.25), transparent 52%),
+            radial-gradient(circle at 20% 80%, rgba(56, 189, 248, 0.18), transparent 55%),
             linear-gradient(135deg, #111827 0%, #0d1320 55%, #090d16 100%);
         display: flex;
         flex-direction: column;
-        justify-content: flex-end;
-        padding: 1rem 1.1rem;
+        justify-content: center;
+        align-items: center;
+        text-align: center;
+        padding: 1.1rem 1rem;
     }
     .hero-img {
         position: absolute;
@@ -81,36 +84,35 @@ render_html(
     .hero-overlay {
         position: absolute;
         inset: 0;
-        background: linear-gradient(180deg, rgba(10, 13, 20, 0.15) 0%, rgba(10, 13, 20, 0.88) 100%);
+        background: linear-gradient(180deg, rgba(10, 13, 20, 0.35) 0%, rgba(10, 13, 20, 0.78) 100%);
     }
     .hero-content {
         position: relative;
         z-index: 2;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
     }
     .hero-badge {
         display: inline-block;
-        font-size: 0.68rem;
-        font-weight: 700;
-        letter-spacing: 0.08em;
+        font-size: 0.74rem;
+        font-weight: 800;
+        letter-spacing: 0.12em;
         text-transform: uppercase;
         color: #fbbf24;
-        background: rgba(245, 158, 11, 0.14);
-        border: 1px solid rgba(245, 158, 11, 0.30);
-        padding: 0.18rem 0.55rem;
+        background: rgba(245, 158, 11, 0.16);
+        border: 1px solid rgba(245, 158, 11, 0.35);
+        padding: 0.24rem 0.75rem;
         border-radius: 999px;
-        margin-bottom: 0.45rem;
+        margin-bottom: 0.5rem;
     }
     .hero-title {
-        font-size: 1.48rem;
+        font-size: 1.65rem;
         font-weight: 800;
         letter-spacing: -0.02em;
         color: #f8fafc;
         line-height: 1.15;
-    }
-    .hero-sub {
-        font-size: 0.80rem;
-        color: #cbd5e1;
-        margin-top: 0.22rem;
     }
 
     /* Sekce */
@@ -128,7 +130,7 @@ render_html(
         color: #94a3b8;
     }
     .sec-meta {
-        font-size: 0.75rem;
+        font-size: 0.74rem;
         color: #64748b;
     }
 
@@ -137,7 +139,7 @@ render_html(
         background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
         border: 1px solid #1f293b;
         border-radius: 16px;
-        padding: 0.95rem 1.05rem;
+        padding: 0.95rem 0.95rem;
         margin-bottom: 0.7rem;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
     }
@@ -154,8 +156,8 @@ render_html(
         color: #4ade80;
         border: 1px solid rgba(34, 197, 94, 0.28);
         border-radius: 999px;
-        padding: 0.2rem 0.6rem;
-        font-size: 0.84rem;
+        padding: 0.24rem 0.68rem;
+        font-size: 0.88rem;
         font-weight: 700;
     }
     .pill-neg {
@@ -164,8 +166,8 @@ render_html(
         color: #f87171;
         border: 1px solid rgba(239, 68, 68, 0.28);
         border-radius: 999px;
-        padding: 0.2rem 0.6rem;
-        font-size: 0.84rem;
+        padding: 0.24rem 0.68rem;
+        font-size: 0.88rem;
         font-weight: 700;
     }
     .pill-neu {
@@ -174,14 +176,53 @@ render_html(
         color: #cbd5e1;
         border: 1px solid rgba(148, 163, 184, 0.25);
         border-radius: 999px;
-        padding: 0.2rem 0.6rem;
-        font-size: 0.84rem;
+        padding: 0.24rem 0.68rem;
+        font-size: 0.88rem;
         font-weight: 700;
     }
     .pos { color: #4ade80; font-weight: 700; }
     .neg { color: #f87171; font-weight: 700; }
     .neu { color: #cbd5e1; font-weight: 600; }
     .muted { color: #94a3b8; font-size: 0.80rem; }
+
+    /* 5-sloupcové detaily uvnitř BTC karty (24H High, 24H Low, OI, CVD, Spot CVD vedle sebe) */
+    .btc-stats-5 {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 0.28rem;
+        margin-top: 0.85rem;
+        padding-top: 0.78rem;
+        border-top: 1px solid #1e293b;
+    }
+    .btc-stat-item {
+        min-width: 0;
+    }
+    .btc-stat-lbl {
+        font-size: 0.60rem;
+        font-weight: 600;
+        color: #64748b;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .btc-stat-val {
+        font-size: 0.76rem;
+        font-weight: 700;
+        color: #e2e8f0;
+        margin-top: 0.14rem;
+        white-space: nowrap;
+        letter-spacing: -0.02em;
+    }
+    .src-foot {
+        margin-top: 0.6rem;
+        padding-top: 0.45rem;
+        border-top: 1px solid rgba(30, 41, 59, 0.6);
+        font-size: 0.65rem;
+        color: #64748b;
+        line-height: 1.35;
+    }
 
     /* 2x2 KPI mřížka */
     .grid-2 {
@@ -216,28 +257,6 @@ render_html(
         margin-top: 0.22rem;
     }
 
-    /* 3-sloupcové detaily uvnitř BTC karty */
-    .btc-stats {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 0.45rem;
-        margin-top: 0.8rem;
-        padding-top: 0.75rem;
-        border-top: 1px solid #1e293b;
-    }
-    .btc-stat-lbl {
-        font-size: 0.69rem;
-        color: #64748b;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-    }
-    .btc-stat-val {
-        font-size: 0.86rem;
-        font-weight: 700;
-        color: #e2e8f0;
-        margin-top: 0.1rem;
-    }
-
     /* Alokační pruh (BTC vs. Akcie) */
     .alloc-bar {
         display: flex;
@@ -264,7 +283,7 @@ render_html(
         vertical-align: middle;
     }
 
-    /* Kompaktní seznam pozic (připraveno pro 6–10+ akcií bez roztahování mobilu) */
+    /* Kompaktní seznam pozic (připraveno pro 6–10+ akcií) */
     .asset-list {
         background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
         border: 1px solid #1f293b;
@@ -379,7 +398,7 @@ render_html(
         color: #e2e8f0;
     }
 
-    /* Stylování tlačítka Obnovit */
+    /* Tlačítko Obnovit */
     div.stButton > button {
         background: #141c2b;
         color: #e2e8f0;
@@ -400,9 +419,9 @@ render_html(
 
 
 # ==============================================================================
-# DATOVÁ VRSTVA — VEŘEJNÁ CENA BTC (OKX) + KURZ USD/CZK
+# DATOVÁ VRSTVA — CENA BTC + MULTI-EXCHANGE OI, PERP CVD & SPOT CVD (24H)
 # ==============================================================================
-def okx_get(path: str, params: dict | None = None, timeout: int = 10) -> list:
+def okx_get(path: str, params: dict | None = None, timeout: int = 6) -> list:
     last_err = None
     for base in OKX_BASES:
         try:
@@ -424,17 +443,253 @@ def fetch_btc_live() -> dict:
 
     last_px = float(s.get("last", 0) or 0)
     open24 = float(s.get("open24h", last_px) or last_px)
-    chg_usd = last_px - open24
-    chg_pct = (chg_usd / open24 * 100.0) if open24 > 0 else 0.0
+    chg_pct = ((last_px - open24) / open24 * 100.0) if open24 > 0 else 0.0
 
     return {
         "price_usd": last_px,
-        "chg_24h_usd": chg_usd,
         "chg_24h_pct": chg_pct,
         "high_24h": float(s.get("high24h", 0) or 0),
         "low_24h": float(s.get("low24h", 0) or 0),
-        "vol_24h_btc": float(s.get("vol24h", 0) or 0),
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
+    }
+
+
+def _oi_okx() -> tuple[str, float] | None:
+    total = 0.0
+    for inst_id in ("BTC-USDT-SWAP", "BTC-USD-SWAP", "BTC-USDC-SWAP"):
+        try:
+            data = okx_get("/api/v5/public/open-interest", {"instType": "SWAP", "instId": inst_id}, timeout=5)
+            if data:
+                total += float(data[0].get("oiCcy", 0) or 0)
+        except Exception:
+            continue
+    return ("OKX", total) if total > 0 else None
+
+
+def _oi_bybit() -> tuple[str, float] | None:
+    for base in BYBIT_BASES:
+        total = 0.0
+        try:
+            r_lin = requests.get(
+                f"{base}/v5/market/tickers",
+                params={"category": "linear", "symbol": "BTCUSDT"},
+                timeout=5,
+            )
+            if r_lin.ok:
+                items = r_lin.json().get("result", {}).get("list", [])
+                if items:
+                    total += float(items[0].get("openInterest", 0) or 0)
+            r_inv = requests.get(
+                f"{base}/v5/market/tickers",
+                params={"category": "inverse", "symbol": "BTCUSD"},
+                timeout=5,
+            )
+            if r_inv.ok:
+                items = r_inv.json().get("result", {}).get("list", [])
+                if items:
+                    oi_usd = float(items[0].get("openInterest", 0) or 0)
+                    px = float(items[0].get("lastPrice", 0) or 0)
+                    if px > 0:
+                        total += oi_usd / px
+            if total > 0:
+                return ("Bybit", total)
+        except Exception:
+            continue
+    return None
+
+
+def _oi_coinbase_intl() -> tuple[str, float] | None:
+    try:
+        r = requests.get(
+            "https://api.international.coinbase.com/api/v1/instruments/BTC-PERP",
+            timeout=5,
+        )
+        if r.ok:
+            j = r.json()
+            oi = float(j.get("quote", {}).get("open_interest", 0) or j.get("open_interest", 0) or 0)
+            if oi > 0:
+                return ("Coinbase", oi)
+    except Exception:
+        pass
+    return None
+
+
+def _oi_binance() -> tuple[str, float] | None:
+    try:
+        r = requests.get(
+            "https://fapi.binance.com/fapi/v1/openInterest",
+            params={"symbol": "BTCUSDT"},
+            timeout=4,
+        )
+        if r.ok:
+            oi = float(r.json().get("openInterest", 0) or 0)
+            if oi > 0:
+                return ("Binance", oi)
+    except Exception:
+        pass
+    return None
+
+
+def _oi_deribit() -> tuple[str, float] | None:
+    try:
+        r = requests.get(
+            "https://www.deribit.com/api/v2/public/get_book_summary_by_instrument",
+            params={"instrument_name": "BTC-PERPETUAL"},
+            timeout=5,
+        )
+        if r.ok:
+            res = r.json().get("result", [])
+            if res:
+                oi_usd = float(res[0].get("open_interest", 0) or 0)
+                mark = float(res[0].get("mark_price", 0) or 0)
+                if mark > 0 and oi_usd > 0:
+                    return ("Deribit", oi_usd / mark)
+    except Exception:
+        pass
+    return None
+
+
+def _oi_hyperliquid() -> tuple[str, float] | None:
+    try:
+        r = requests.post(
+            "https://api.hyperliquid.xyz/info",
+            json={"type": "metaAndAssetCtxs"},
+            timeout=5,
+        )
+        if r.ok:
+            data = r.json()
+            if isinstance(data, list) and len(data) >= 2:
+                universe = data[0].get("universe", [])
+                ctxs = data[1]
+                for i, asset in enumerate(universe):
+                    if asset.get("name") == "BTC" and i < len(ctxs):
+                        oi = float(ctxs[i].get("openInterest", 0) or 0)
+                        if oi > 0:
+                            return ("Hyperliquid", oi)
+    except Exception:
+        pass
+    return None
+
+
+def _oi_bitget() -> tuple[str, float] | None:
+    try:
+        r = requests.get(
+            "https://api.bitget.com/api/v2/mix/market/open-interest",
+            params={"symbol": "BTCUSDT", "productType": "USDT-FUTURES"},
+            timeout=5,
+        )
+        if r.ok:
+            lst = r.json().get("data", {}).get("openInterestList", [])
+            if lst:
+                oi = float(lst[0].get("size", 0) or 0)
+                if oi > 0:
+                    return ("Bitget", oi)
+    except Exception:
+        pass
+    return None
+
+
+def _cvd_perp_okx(btc_price: float) -> tuple[str, float] | None:
+    try:
+        rows = okx_get(
+            "/api/v5/rubik/stat/taker-volume",
+            {"ccy": "BTC", "instType": "CONTRACTS", "period": "1H"},
+            timeout=6,
+        )
+        if not rows or btc_price <= 0:
+            return None
+        rows_sorted = sorted(rows, key=lambda x: int(x[0]))[-24:]
+        delta_usd = sum(float(r[2]) - float(r[1]) for r in rows_sorted)
+        return ("OKX", delta_usd / btc_price)
+    except Exception:
+        return None
+
+
+def _cvd_perp_binance() -> tuple[str, float] | None:
+    try:
+        r = requests.get(
+            "https://fapi.binance.com/fapi/v1/klines",
+            params={"symbol": "BTCUSDT", "interval": "1h", "limit": 24},
+            timeout=4,
+        )
+        if r.ok:
+            klines = r.json()
+            if isinstance(klines, list) and klines:
+                delta_btc = sum(2.0 * float(k[9]) - float(k[5]) for k in klines)
+                return ("Binance", delta_btc)
+    except Exception:
+        pass
+    return None
+
+
+def _cvd_spot_okx() -> tuple[str, float] | None:
+    try:
+        rows = okx_get(
+            "/api/v5/rubik/stat/taker-volume",
+            {"ccy": "BTC", "instType": "SPOT", "period": "1H"},
+            timeout=6,
+        )
+        if not rows:
+            return None
+        rows_sorted = sorted(rows, key=lambda x: int(x[0]))[-24:]
+        delta_btc = sum(float(r[2]) - float(r[1]) for r in rows_sorted)
+        return ("OKX", delta_btc)
+    except Exception:
+        return None
+
+
+def _cvd_spot_binance() -> tuple[str, float] | None:
+    total = 0.0
+    ok_any = False
+    for sym in ("BTCUSDT", "BTCUSDC"):
+        try:
+            r = requests.get(
+                "https://data-api.binance.vision/api/v3/klines",
+                params={"symbol": sym, "interval": "1h", "limit": 24},
+                timeout=5,
+            )
+            if r.ok:
+                klines = r.json()
+                if isinstance(klines, list) and klines:
+                    total += sum(2.0 * float(k[9]) - float(k[5]) for k in klines)
+                    ok_any = True
+        except Exception:
+            continue
+    return ("Binance", total) if ok_any else None
+
+
+@st.cache_data(ttl=60)
+def fetch_btc_flow_multi(btc_price: float) -> dict:
+    """Paralelně agreguje OI (BTC) a 24H Perp / Spot CVD (BTC) ze všech dostupných burz."""
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        oi_futs = [
+            ex.submit(_oi_okx),
+            ex.submit(_oi_bybit),
+            ex.submit(_oi_coinbase_intl),
+            ex.submit(_oi_binance),
+            ex.submit(_oi_deribit),
+            ex.submit(_oi_hyperliquid),
+            ex.submit(_oi_bitget),
+        ]
+        perp_futs = [
+            ex.submit(_cvd_perp_okx, btc_price),
+            ex.submit(_cvd_perp_binance),
+        ]
+        spot_futs = [
+            ex.submit(_cvd_spot_okx),
+            ex.submit(_cvd_spot_binance),
+        ]
+
+        oi_res = [f.result() for f in oi_futs if f.result() is not None]
+        perp_res = [f.result() for f in perp_futs if f.result() is not None]
+        spot_res = [f.result() for f in spot_futs if f.result() is not None]
+
+    return {
+        "oi_btc": sum(v for _, v in oi_res),
+        "oi_sources": [name for name, _ in oi_res],
+        "perp_cvd_btc": sum(v for _, v in perp_res),
+        "perp_sources": [name for name, _ in perp_res],
+        "spot_cvd_btc": sum(v for _, v in spot_res),
+        "spot_sources": [name for name, _ in spot_res],
     }
 
 
@@ -520,6 +775,18 @@ def fmt_usd(val: float, dec: int = 0, signed: bool = False) -> str:
     return f"{sign}${val:,.{dec}f}".replace(",", " ")
 
 
+def fmt_compact_btc(val: float, signed: bool = False) -> str:
+    if abs(val) < 0.5:
+        return "0"
+    sign = "+" if (signed and val > 0) else ("-" if val < 0 else "")
+    a = abs(val)
+    if a >= 10000:
+        return f"{sign}{a / 1000.0:.1f}k"
+    if a >= 1000:
+        return f"{sign}{a / 1000.0:.2f}k"
+    return f"{sign}{a:,.0f}".replace(",", " ")
+
+
 def cls_sign(val: float) -> str:
     return "pos" if val > 0 else ("neg" if val < 0 else "neu")
 
@@ -534,23 +801,23 @@ def pill_sign(val: float) -> str:
 try:
     btc = fetch_btc_live()
 except Exception as e:
-    st.error(f"Chyba načítání ceny BTC z OKX: {e}")
+    st.error(f"Chyba načítání ceny BTC: {e}")
     st.stop()
 
+flow = fetch_btc_flow_multi(btc["price_usd"])
 usd_czk = fetch_usd_czk_rate()
 btc_price_czk = btc["price_usd"] * usd_czk
-vol_24h_str = f"{btc['vol_24h_btc']:,.0f}".replace(",", " ")
 
-# Pevná BTC pozice (Trezor)
-btc_value_czk = TREZOR_BTC * btc_price_czk
-btc_pnl_czk = btc_value_czk - TREZOR_INVESTED_CZK
-btc_pnl_pct = (btc_pnl_czk / TREZOR_INVESTED_CZK * 100.0) if TREZOR_INVESTED_CZK > 0 else 0.0
-btc_avg_czk = TREZOR_INVESTED_CZK / TREZOR_BTC
+# Pevná BTC pozice
+btc_value_czk = FIXED_BTC * btc_price_czk
+btc_pnl_czk = btc_value_czk - FIXED_BTC_INVESTED_CZK
+btc_pnl_pct = (btc_pnl_czk / FIXED_BTC_INVESTED_CZK * 100.0) if FIXED_BTC_INVESTED_CZK > 0 else 0.0
+btc_avg_czk = FIXED_BTC_INVESTED_CZK / FIXED_BTC
 btc_avg_usd = btc_avg_czk / usd_czk
 btc_vs_avg_usd = btc["price_usd"] - btc_avg_usd
 
 # ==============================================================================
-# 1. HERO BANNER (VLASTNÍ 3D OBRÁZEK NEBO TMAVÉ 3D POZADÍ) + OBNOVIT
+# 1. HERO BANNER (VYCENTROVANÝ ŽLUTÝ NADPIS BEZ 2027, BEZ SUBTEXTU)
 # ==============================================================================
 banner_uri = load_banner_data_uri()
 banner_img_html = f'<img class="hero-img" src="{banner_uri}" alt="3D Banner"/>' if banner_uri else ""
@@ -561,9 +828,8 @@ render_html(
         {banner_img_html}
         <div class="hero-overlay"></div>
         <div class="hero-content">
-            <div class="hero-badge">PORTFOLIO 2027 • LIVE</div>
+            <div class="hero-badge">PORTFOLIO • LIVE</div>
             <div class="hero-title">BTC &amp; Akcie</div>
-            <div class="hero-sub">OKX Spot + Trezor &nbsp;•&nbsp; USD/CZK {usd_czk:.2f} Kč &nbsp;•&nbsp; {btc['updated_at']}</div>
         </div>
     </div>
     """
@@ -574,52 +840,66 @@ if st.button("🔄 Obnovit živé ceny", use_container_width=True):
     st.rerun()
 
 # ==============================================================================
-# 2. AKTUÁLNÍ DETAILY K BTC (ŽIVÁ CENA)
+# 2. AKTUÁLNÍ DETAILY K BTC (JEN USD + %, POD TÍM 5 STATISTIK VEDLE SEBE)
 # ==============================================================================
 render_html(
     """
     <div class="sec-head">
         <div class="sec-title">Bitcoin • Aktuální trh</div>
-        <div class="sec-meta">OKX Spot BTC/USDT</div>
     </div>
     """
 )
+
+oi_str = fmt_compact_btc(flow["oi_btc"], signed=False) if flow["oi_sources"] else "—"
+cvd_str = fmt_compact_btc(flow["perp_cvd_btc"], signed=True) if flow["perp_sources"] else "—"
+spot_str = fmt_compact_btc(flow["spot_cvd_btc"], signed=True) if flow["spot_sources"] else "—"
+
+cvd_cls = cls_sign(flow["perp_cvd_btc"]) if flow["perp_sources"] else "neu"
+spot_cls = cls_sign(flow["spot_cvd_btc"]) if flow["spot_sources"] else "neu"
+
+oi_src_txt = ", ".join(flow["oi_sources"]) if flow["oi_sources"] else "—"
+perp_src_txt = ", ".join(flow["perp_sources"]) if flow["perp_sources"] else "—"
+spot_src_txt = ", ".join(flow["spot_sources"]) if flow["spot_sources"] else "—"
 
 render_html(
     f"""
     <div class="card">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
-            <div>
-                <div class="price-main">{fmt_usd(btc['price_usd'], 1)}</div>
-                <div class="muted" style="margin-top:0.2rem;">{fmt_czk(btc_price_czk)} / 1 BTC</div>
-            </div>
-            <div style="text-align:right;">
-                <div class="{pill_sign(btc['chg_24h_pct'])}">{btc['chg_24h_pct']:+.2f}%</div>
-                <div class="muted" style="margin-top:0.25rem;">{fmt_usd(btc['chg_24h_usd'], 0, signed=True)} (24h)</div>
-            </div>
+            <div class="price-main">{fmt_usd(btc['price_usd'], 1)}</div>
+            <div class="{pill_sign(btc['chg_24h_pct'])}">{btc['chg_24h_pct']:+.2f}%</div>
         </div>
-        <div class="btc-stats">
-            <div>
+        <div class="btc-stats-5">
+            <div class="btc-stat-item">
                 <div class="btc-stat-lbl">24H High</div>
                 <div class="btc-stat-val">{fmt_usd(btc['high_24h'], 0)}</div>
             </div>
-            <div>
+            <div class="btc-stat-item">
                 <div class="btc-stat-lbl">24H Low</div>
                 <div class="btc-stat-val">{fmt_usd(btc['low_24h'], 0)}</div>
             </div>
-            <div>
-                <div class="btc-stat-lbl">Objem 24H</div>
-                <div class="btc-stat-val">{vol_24h_str} BTC</div>
+            <div class="btc-stat-item">
+                <div class="btc-stat-lbl">OI</div>
+                <div class="btc-stat-val">{oi_str}</div>
             </div>
+            <div class="btc-stat-item">
+                <div class="btc-stat-lbl">CVD</div>
+                <div class="btc-stat-val {cvd_cls}">{cvd_str}</div>
+            </div>
+            <div class="btc-stat-item">
+                <div class="btc-stat-lbl">Spot CVD</div>
+                <div class="btc-stat-val {spot_cls}">{spot_str}</div>
+            </div>
+        </div>
+        <div class="src-foot">
+            BTC (24H) • OI: {oi_src_txt} • CVD: {perp_src_txt} • Spot: {spot_src_txt}
         </div>
     </div>
     """
 )
 
 # ==============================================================================
-# 3. CELKOVÉ PORTFOLIO (PŘIPRAVENO PRO BTC + 6–7+ AKCIÍ Z OKX)
+# 3. CELKOVÉ PORTFOLIO (PŘIPRAVENO PRO BTC + 6–7+ AKCIÍ)
 # ==============================================================================
-# V kroku 2 se sem automaticky načtou reálné akcie přes OKX Read-only API.
 show_demo = st.toggle("👁️ Náhled vzhledu se 7 akciemi (jen ukázka)", value=False)
 stock_positions = get_demo_stocks(usd_czk) if show_demo else []
 
@@ -627,14 +907,14 @@ stocks_value_czk = sum(s["value_czk"] for s in stock_positions)
 stocks_invested_czk = sum(s["invested_czk"] for s in stock_positions)
 
 total_value_czk = btc_value_czk + stocks_value_czk
-total_invested_czk = TREZOR_INVESTED_CZK + stocks_invested_czk
+total_invested_czk = FIXED_BTC_INVESTED_CZK + stocks_invested_czk
 total_pnl_czk = total_value_czk - total_invested_czk
 total_pnl_pct = (total_pnl_czk / total_invested_czk * 100.0) if total_invested_czk > 0 else 0.0
 
 btc_share_pct = (btc_value_czk / total_value_czk * 100.0) if total_value_czk > 0 else 100.0
 stk_share_pct = max(0.0, 100.0 - btc_share_pct)
 
-mode_meta = "UKÁZKA + TREZOR" if show_demo else "REÁLNÝ STAV"
+mode_meta = "UKÁZKA" if show_demo else "REÁLNÝ STAV"
 render_html(
     f"""
     <div class="sec-head">
@@ -663,7 +943,7 @@ render_html(
         <div class="kpi">
             <div class="kpi-lbl">Investovaná částka</div>
             <div class="kpi-val">{fmt_czk(total_invested_czk)}</div>
-            <div class="kpi-sub muted">Trezor {fmt_czk(TREZOR_INVESTED_CZK)}</div>
+            <div class="kpi-sub muted">BTC {fmt_czk(FIXED_BTC_INVESTED_CZK)}</div>
         </div>
         <div class="kpi">
             <div class="kpi-lbl">BTC AVG cena</div>
@@ -695,13 +975,12 @@ render_html(
 )
 
 # ==============================================================================
-# 4. POZICE — PEVNÝ BITCOIN (TREZOR)
+# 4. POZICE — BTC
 # ==============================================================================
 render_html(
     """
     <div class="sec-head">
-        <div class="sec-title">Bitcoin • Trezor</div>
-        <div class="sec-meta">Pevný stav</div>
+        <div class="sec-title">BTC</div>
     </div>
     """
 )
@@ -714,7 +993,7 @@ render_html(
                 <div class="asset-icon ico-btc">₿</div>
                 <div style="min-width:0;">
                     <div class="asset-name">Bitcoin <span class="tag-lock">PEVNÉ</span></div>
-                    <div class="asset-sub">{TREZOR_BTC:.4f} BTC • AVG {fmt_usd(btc_avg_usd, 0)} • Inv. {fmt_czk(TREZOR_INVESTED_CZK)}</div>
+                    <div class="asset-sub">{FIXED_BTC:.4f} BTC • AVG {fmt_usd(btc_avg_usd, 0)} • Inv. {fmt_czk(FIXED_BTC_INVESTED_CZK)}</div>
                 </div>
             </div>
             <div class="asset-right">
@@ -727,13 +1006,13 @@ render_html(
 )
 
 # ==============================================================================
-# 5. POZICE — AKCIE (OKX API — PŘIPRAVENO PRO 6–7+ AKCIÍ)
+# 5. POZICE — AKCIE
 # ==============================================================================
-stk_meta = f"{len(stock_positions)} pozic • UKÁZKA" if show_demo else "Čeká na OKX API (Krok 2)"
+stk_meta = f"{len(stock_positions)} pozic • UKÁZKA" if show_demo else "Čeká na API (Krok 2)"
 render_html(
     f"""
     <div class="sec-head">
-        <div class="sec-title">Akcie • OKX</div>
+        <div class="sec-title">Akcie</div>
         <div class="sec-meta">{stk_meta}</div>
     </div>
     """
@@ -768,8 +1047,8 @@ else:
     render_html(
         """
         <div class="empty-box">
-            <b>Zatím bez napojení na OKX API</b><br/>
-            V kroku 2 připojíme nový Read-only API klíč a všechny tvoje nakoupené akcie z OKX
+            <b>Zatím bez napojení na API</b><br/>
+            V kroku 2 připojíme nový Read-only API klíč a všechny tvoje nakoupené akcie
             (6, 7 i více) se tady automaticky zobrazí s počtem kusů, AVG cenou, hodnotou v Kč a PnL.
         </div>
         """
