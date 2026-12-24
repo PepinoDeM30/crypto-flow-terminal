@@ -1,5 +1,4 @@
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import os
 import requests
 import streamlit as st
@@ -9,10 +8,9 @@ import streamlit as st
 # ==============================================================================
 APP_TITLE = "Portfolio"
 OKX_BASES = ["https://www.okx.com", "https://aws.okx.com"]
-BYBIT_BASES = ["https://api.bybit.com", "https://api.bytick.com"]
 BANNER_CANDIDATES = ["banner.png", "banner.jpg", "banner.jpeg", "banner.webp"]
 
-# Pevná část BTC mimo OKX — neměnná
+# Pevná část BTC — neměnná
 FIXED_BTC = 0.0395
 FIXED_BTC_INVESTED_CZK = 53000.0
 
@@ -215,14 +213,6 @@ render_html(
         white-space: nowrap;
         letter-spacing: -0.02em;
     }
-    .src-foot {
-        margin-top: 0.6rem;
-        padding-top: 0.45rem;
-        border-top: 1px solid rgba(30, 41, 59, 0.6);
-        font-size: 0.65rem;
-        color: #64748b;
-        line-height: 1.35;
-    }
 
     /* 2x2 KPI mřížka */
     .grid-2 {
@@ -419,9 +409,9 @@ render_html(
 
 
 # ==============================================================================
-# DATOVÁ VRSTVA — CENA BTC + MULTI-EXCHANGE OI, PERP CVD & SPOT CVD (24H)
+# DATOVÁ VRSTVA — CENA BTC + OI, PERP CVD & SPOT CVD (24H) Z JEDNOHO ZDROJE
 # ==============================================================================
-def okx_get(path: str, params: dict | None = None, timeout: int = 6) -> list:
+def okx_get(path: str, params: dict | None = None, timeout: int = 8) -> list:
     last_err = None
     for base in OKX_BASES:
         try:
@@ -430,10 +420,10 @@ def okx_get(path: str, params: dict | None = None, timeout: int = 6) -> list:
             payload = r.json()
             if str(payload.get("code")) == "0":
                 return payload.get("data", [])
-            last_err = payload.get("msg", "OKX API error")
+            last_err = payload.get("msg", "API error")
         except Exception as e:
             last_err = str(e)
-    raise RuntimeError(f"OKX chyba ({path}): {last_err}")
+    raise RuntimeError(f"Chyba dat ({path}): {last_err}")
 
 
 @st.cache_data(ttl=15)
@@ -453,243 +443,51 @@ def fetch_btc_live() -> dict:
     }
 
 
-def _oi_okx() -> tuple[str, float] | None:
-    total = 0.0
+@st.cache_data(ttl=60)
+def fetch_btc_flow_okx(btc_price: float) -> dict:
+    """Načte OI (BTC) a 24H Perp CVD + 24H Spot CVD (BTC) čistě z jednoho zdroje pro férové srovnání."""
+    oi_btc = 0.0
+    oi_ok = False
     for inst_id in ("BTC-USDT-SWAP", "BTC-USD-SWAP", "BTC-USDC-SWAP"):
         try:
-            data = okx_get("/api/v5/public/open-interest", {"instType": "SWAP", "instId": inst_id}, timeout=5)
+            data = okx_get("/api/v5/public/open-interest", {"instType": "SWAP", "instId": inst_id}, timeout=6)
             if data:
-                total += float(data[0].get("oiCcy", 0) or 0)
+                oi_btc += float(data[0].get("oiCcy", 0) or 0)
+                oi_ok = True
         except Exception:
             continue
-    return ("OKX", total) if total > 0 else None
 
-
-def _oi_bybit() -> tuple[str, float] | None:
-    for base in BYBIT_BASES:
-        total = 0.0
-        try:
-            r_lin = requests.get(
-                f"{base}/v5/market/tickers",
-                params={"category": "linear", "symbol": "BTCUSDT"},
-                timeout=5,
-            )
-            if r_lin.ok:
-                items = r_lin.json().get("result", {}).get("list", [])
-                if items:
-                    total += float(items[0].get("openInterest", 0) or 0)
-            r_inv = requests.get(
-                f"{base}/v5/market/tickers",
-                params={"category": "inverse", "symbol": "BTCUSD"},
-                timeout=5,
-            )
-            if r_inv.ok:
-                items = r_inv.json().get("result", {}).get("list", [])
-                if items:
-                    oi_usd = float(items[0].get("openInterest", 0) or 0)
-                    px = float(items[0].get("lastPrice", 0) or 0)
-                    if px > 0:
-                        total += oi_usd / px
-            if total > 0:
-                return ("Bybit", total)
-        except Exception:
-            continue
-    return None
-
-
-def _oi_coinbase_intl() -> tuple[str, float] | None:
-    try:
-        r = requests.get(
-            "https://api.international.coinbase.com/api/v1/instruments/BTC-PERP",
-            timeout=5,
-        )
-        if r.ok:
-            j = r.json()
-            oi = float(j.get("quote", {}).get("open_interest", 0) or j.get("open_interest", 0) or 0)
-            if oi > 0:
-                return ("Coinbase", oi)
-    except Exception:
-        pass
-    return None
-
-
-def _oi_binance() -> tuple[str, float] | None:
-    try:
-        r = requests.get(
-            "https://fapi.binance.com/fapi/v1/openInterest",
-            params={"symbol": "BTCUSDT"},
-            timeout=4,
-        )
-        if r.ok:
-            oi = float(r.json().get("openInterest", 0) or 0)
-            if oi > 0:
-                return ("Binance", oi)
-    except Exception:
-        pass
-    return None
-
-
-def _oi_deribit() -> tuple[str, float] | None:
-    try:
-        r = requests.get(
-            "https://www.deribit.com/api/v2/public/get_book_summary_by_instrument",
-            params={"instrument_name": "BTC-PERPETUAL"},
-            timeout=5,
-        )
-        if r.ok:
-            res = r.json().get("result", [])
-            if res:
-                oi_usd = float(res[0].get("open_interest", 0) or 0)
-                mark = float(res[0].get("mark_price", 0) or 0)
-                if mark > 0 and oi_usd > 0:
-                    return ("Deribit", oi_usd / mark)
-    except Exception:
-        pass
-    return None
-
-
-def _oi_hyperliquid() -> tuple[str, float] | None:
-    try:
-        r = requests.post(
-            "https://api.hyperliquid.xyz/info",
-            json={"type": "metaAndAssetCtxs"},
-            timeout=5,
-        )
-        if r.ok:
-            data = r.json()
-            if isinstance(data, list) and len(data) >= 2:
-                universe = data[0].get("universe", [])
-                ctxs = data[1]
-                for i, asset in enumerate(universe):
-                    if asset.get("name") == "BTC" and i < len(ctxs):
-                        oi = float(ctxs[i].get("openInterest", 0) or 0)
-                        if oi > 0:
-                            return ("Hyperliquid", oi)
-    except Exception:
-        pass
-    return None
-
-
-def _oi_bitget() -> tuple[str, float] | None:
-    try:
-        r = requests.get(
-            "https://api.bitget.com/api/v2/mix/market/open-interest",
-            params={"symbol": "BTCUSDT", "productType": "USDT-FUTURES"},
-            timeout=5,
-        )
-        if r.ok:
-            lst = r.json().get("data", {}).get("openInterestList", [])
-            if lst:
-                oi = float(lst[0].get("size", 0) or 0)
-                if oi > 0:
-                    return ("Bitget", oi)
-    except Exception:
-        pass
-    return None
-
-
-def _cvd_perp_okx(btc_price: float) -> tuple[str, float] | None:
+    perp_cvd_btc = None
     try:
         rows = okx_get(
             "/api/v5/rubik/stat/taker-volume",
             {"ccy": "BTC", "instType": "CONTRACTS", "period": "1H"},
             timeout=6,
         )
-        if not rows or btc_price <= 0:
-            return None
-        rows_sorted = sorted(rows, key=lambda x: int(x[0]))[-24:]
-        delta_usd = sum(float(r[2]) - float(r[1]) for r in rows_sorted)
-        return ("OKX", delta_usd / btc_price)
-    except Exception:
-        return None
-
-
-def _cvd_perp_binance() -> tuple[str, float] | None:
-    try:
-        r = requests.get(
-            "https://fapi.binance.com/fapi/v1/klines",
-            params={"symbol": "BTCUSDT", "interval": "1h", "limit": 24},
-            timeout=4,
-        )
-        if r.ok:
-            klines = r.json()
-            if isinstance(klines, list) and klines:
-                delta_btc = sum(2.0 * float(k[9]) - float(k[5]) for k in klines)
-                return ("Binance", delta_btc)
+        if rows and btc_price > 0:
+            rows_sorted = sorted(rows, key=lambda x: int(x[0]))[-24:]
+            delta_usd = sum(float(r[2]) - float(r[1]) for r in rows_sorted)
+            perp_cvd_btc = delta_usd / btc_price
     except Exception:
         pass
-    return None
 
-
-def _cvd_spot_okx() -> tuple[str, float] | None:
+    spot_cvd_btc = None
     try:
         rows = okx_get(
             "/api/v5/rubik/stat/taker-volume",
             {"ccy": "BTC", "instType": "SPOT", "period": "1H"},
             timeout=6,
         )
-        if not rows:
-            return None
-        rows_sorted = sorted(rows, key=lambda x: int(x[0]))[-24:]
-        delta_btc = sum(float(r[2]) - float(r[1]) for r in rows_sorted)
-        return ("OKX", delta_btc)
+        if rows:
+            rows_sorted = sorted(rows, key=lambda x: int(x[0]))[-24:]
+            spot_cvd_btc = sum(float(r[2]) - float(r[1]) for r in rows_sorted)
     except Exception:
-        return None
-
-
-def _cvd_spot_binance() -> tuple[str, float] | None:
-    total = 0.0
-    ok_any = False
-    for sym in ("BTCUSDT", "BTCUSDC"):
-        try:
-            r = requests.get(
-                "https://data-api.binance.vision/api/v3/klines",
-                params={"symbol": sym, "interval": "1h", "limit": 24},
-                timeout=5,
-            )
-            if r.ok:
-                klines = r.json()
-                if isinstance(klines, list) and klines:
-                    total += sum(2.0 * float(k[9]) - float(k[5]) for k in klines)
-                    ok_any = True
-        except Exception:
-            continue
-    return ("Binance", total) if ok_any else None
-
-
-@st.cache_data(ttl=60)
-def fetch_btc_flow_multi(btc_price: float) -> dict:
-    """Paralelně agreguje OI (BTC) a 24H Perp / Spot CVD (BTC) ze všech dostupných burz."""
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        oi_futs = [
-            ex.submit(_oi_okx),
-            ex.submit(_oi_bybit),
-            ex.submit(_oi_coinbase_intl),
-            ex.submit(_oi_binance),
-            ex.submit(_oi_deribit),
-            ex.submit(_oi_hyperliquid),
-            ex.submit(_oi_bitget),
-        ]
-        perp_futs = [
-            ex.submit(_cvd_perp_okx, btc_price),
-            ex.submit(_cvd_perp_binance),
-        ]
-        spot_futs = [
-            ex.submit(_cvd_spot_okx),
-            ex.submit(_cvd_spot_binance),
-        ]
-
-        oi_res = [f.result() for f in oi_futs if f.result() is not None]
-        perp_res = [f.result() for f in perp_futs if f.result() is not None]
-        spot_res = [f.result() for f in spot_futs if f.result() is not None]
+        pass
 
     return {
-        "oi_btc": sum(v for _, v in oi_res),
-        "oi_sources": [name for name, _ in oi_res],
-        "perp_cvd_btc": sum(v for _, v in perp_res),
-        "perp_sources": [name for name, _ in perp_res],
-        "spot_cvd_btc": sum(v for _, v in spot_res),
-        "spot_sources": [name for name, _ in spot_res],
+        "oi_btc": oi_btc if oi_ok else None,
+        "perp_cvd_btc": perp_cvd_btc,
+        "spot_cvd_btc": spot_cvd_btc,
     }
 
 
@@ -804,7 +602,7 @@ except Exception as e:
     st.error(f"Chyba načítání ceny BTC: {e}")
     st.stop()
 
-flow = fetch_btc_flow_multi(btc["price_usd"])
+flow = fetch_btc_flow_okx(btc["price_usd"])
 usd_czk = fetch_usd_czk_rate()
 btc_price_czk = btc["price_usd"] * usd_czk
 
@@ -817,7 +615,7 @@ btc_avg_usd = btc_avg_czk / usd_czk
 btc_vs_avg_usd = btc["price_usd"] - btc_avg_usd
 
 # ==============================================================================
-# 1. HERO BANNER (VYCENTROVANÝ ŽLUTÝ NADPIS BEZ 2027, BEZ SUBTEXTU)
+# 1. HERO BANNER
 # ==============================================================================
 banner_uri = load_banner_data_uri()
 banner_img_html = f'<img class="hero-img" src="{banner_uri}" alt="3D Banner"/>' if banner_uri else ""
@@ -840,7 +638,7 @@ if st.button("🔄 Obnovit živé ceny", use_container_width=True):
     st.rerun()
 
 # ==============================================================================
-# 2. AKTUÁLNÍ DETAILY K BTC (JEN USD + %, POD TÍM 5 STATISTIK VEDLE SEBE)
+# 2. AKTUÁLNÍ DETAILY K BTC (CENA + %, POD TÍM 5 STATISTIK VEDLE SEBE)
 # ==============================================================================
 render_html(
     """
@@ -850,16 +648,12 @@ render_html(
     """
 )
 
-oi_str = fmt_compact_btc(flow["oi_btc"], signed=False) if flow["oi_sources"] else "—"
-cvd_str = fmt_compact_btc(flow["perp_cvd_btc"], signed=True) if flow["perp_sources"] else "—"
-spot_str = fmt_compact_btc(flow["spot_cvd_btc"], signed=True) if flow["spot_sources"] else "—"
+oi_str = fmt_compact_btc(flow["oi_btc"], signed=False) if flow["oi_btc"] is not None else "—"
+cvd_str = fmt_compact_btc(flow["perp_cvd_btc"], signed=True) if flow["perp_cvd_btc"] is not None else "—"
+spot_str = fmt_compact_btc(flow["spot_cvd_btc"], signed=True) if flow["spot_cvd_btc"] is not None else "—"
 
-cvd_cls = cls_sign(flow["perp_cvd_btc"]) if flow["perp_sources"] else "neu"
-spot_cls = cls_sign(flow["spot_cvd_btc"]) if flow["spot_sources"] else "neu"
-
-oi_src_txt = ", ".join(flow["oi_sources"]) if flow["oi_sources"] else "—"
-perp_src_txt = ", ".join(flow["perp_sources"]) if flow["perp_sources"] else "—"
-spot_src_txt = ", ".join(flow["spot_sources"]) if flow["spot_sources"] else "—"
+cvd_cls = cls_sign(flow["perp_cvd_btc"]) if flow["perp_cvd_btc"] is not None else "neu"
+spot_cls = cls_sign(flow["spot_cvd_btc"]) if flow["spot_cvd_btc"] is not None else "neu"
 
 render_html(
     f"""
@@ -889,9 +683,6 @@ render_html(
                 <div class="btc-stat-lbl">Spot CVD</div>
                 <div class="btc-stat-val {spot_cls}">{spot_str}</div>
             </div>
-        </div>
-        <div class="src-foot">
-            BTC (24H) • OI: {oi_src_txt} • CVD: {perp_src_txt} • Spot: {spot_src_txt}
         </div>
     </div>
     """
