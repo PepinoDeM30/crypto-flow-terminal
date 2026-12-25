@@ -1,5 +1,11 @@
 import base64
+from datetime import datetime, timezone
+import hashlib
+import hmac
+from html import escape as html_escape
 import os
+import re
+from urllib.parse import urlencode
 import requests
 import streamlit as st
 
@@ -7,12 +13,24 @@ import streamlit as st
 # KONFIGURACE APLIKACE (MOBILE-FIRST | PORTFOLIO — BTC + AKCIE)
 # ==============================================================================
 APP_TITLE = "Portfolio"
-OKX_BASES = ["https://www.okx.com", "https://aws.okx.com"]
+OKX_BASES = [
+    "https://www.okx.com",
+    "https://eea.okx.com",
+    "https://aws.okx.com",
+]
 BANNER_CANDIDATES = ["banner.png", "banner.jpg", "banner.jpeg", "banner.webp"]
 
 # Pevná část BTC — neměnná
 FIXED_BTC = 0.0395
 FIXED_BTC_INVESTED_CZK = 53000.0
+
+# Filtr aktiv z obchodního účtu (ignorovat fiat/stablecoiny a drobky pod 20 Kč)
+IGNORED_CCYS = {"USDC", "USDT", "USDG", "EUR", "USD", "CZK", "DAI", "FDUSD"}
+DUST_THRESHOLD_CZK = 20.0
+
+# Počátek počítání Trading PnL (uzavřené pozice od 1. 1. 2027 00:00 UTC)
+TRADING_PNL_START_UTC = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+TRADING_PNL_START_MS = int(TRADING_PNL_START_UTC.timestamp() * 1000)
 
 st.set_page_config(
     page_title=APP_TITLE,
@@ -388,6 +406,32 @@ render_html(
         color: #e2e8f0;
     }
 
+    /* Karta Trading PnL */
+    .tpnl-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.6rem;
+    }
+    .tpnl-main {
+        font-size: 1.55rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        line-height: 1.15;
+    }
+    .tpnl-foot {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.5rem;
+        margin-top: 0.72rem;
+        padding-top: 0.62rem;
+        border-top: 1px solid #1e293b;
+        font-size: 0.74rem;
+        color: #94a3b8;
+        flex-wrap: wrap;
+    }
+
     /* Tlačítko Obnovit */
     div.stButton > button {
         background: #141c2b;
@@ -409,8 +453,42 @@ render_html(
 
 
 # ==============================================================================
-# DATOVÁ VRSTVA — CENA BTC + OI, PERP CVD & SPOT CVD (24H) Z JEDNOHO ZDROJE
+# DATOVÁ VRSTVA — VEŘEJNÁ I PRIVÁTNÍ API V5 (HMAC-SHA256)
 # ==============================================================================
+def safe_float(val, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_secret_str(key: str, default: str = "") -> str:
+    try:
+        val = st.secrets.get(key, default)
+        return str(val).strip() if val is not None else default
+    except Exception:
+        return default
+
+
+def get_api_credentials() -> tuple[str, str, str] | None:
+    api_key = get_secret_str("OKX_API_KEY")
+    secret_key = get_secret_str("OKX_SECRET_KEY")
+    passphrase = get_secret_str("OKX_PASSPHRASE")
+    if api_key and secret_key and passphrase:
+        return api_key, secret_key, passphrase
+    return None
+
+
+def get_trading_pnl_offset_usd() -> float:
+    return safe_float(get_secret_str("TRADING_PNL_OFFSET_USD", "0.0"), 0.0)
+
+
+def sanitize_err(msg: str) -> str:
+    return re.sub(r"(?i)\bokx\b", "API", str(msg or "")).strip()
+
+
 def okx_get(path: str, params: dict | None = None, timeout: int = 8) -> list:
     last_err = None
     for base in OKX_BASES:
@@ -420,10 +498,175 @@ def okx_get(path: str, params: dict | None = None, timeout: int = 8) -> list:
             payload = r.json()
             if str(payload.get("code")) == "0":
                 return payload.get("data", [])
-            last_err = payload.get("msg", "API error")
+            last_err = sanitize_err(payload.get("msg", "API error"))
         except Exception as e:
-            last_err = str(e)
-    raise RuntimeError(f"Chyba dat ({path}): {last_err}")
+            last_err = type(e).__name__
+    raise RuntimeError(f"Chyba načítání tržních dat ({last_err})")
+
+
+def okx_private_get(
+    path: str,
+    params: dict | None = None,
+    timeout: int = 10,
+) -> list:
+    creds = get_api_credentials()
+    if not creds:
+        raise RuntimeError("API klíče nejsou nastaveny.")
+    api_key, secret_key, passphrase = creds
+
+    query = urlencode(params) if params else ""
+    request_path = f"{path}?{query}" if query else path
+
+    last_err = None
+    for base in OKX_BASES:
+        try:
+            timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            prehash = f"{timestamp}GET{request_path}"
+            signature = base64.b64encode(
+                hmac.new(
+                    secret_key.encode("utf-8"),
+                    prehash.encode("utf-8"),
+                    hashlib.sha256,
+                ).digest()
+            ).decode("utf-8")
+
+            headers = {
+                "OK-ACCESS-KEY": api_key,
+                "OK-ACCESS-SIGN": signature,
+                "OK-ACCESS-TIMESTAMP": timestamp,
+                "OK-ACCESS-PASSPHRASE": passphrase,
+                "Content-Type": "application/json",
+            }
+            r = requests.get(f"{base}{request_path}", headers=headers, timeout=timeout)
+            if r.status_code == 200:
+                payload = r.json()
+                if str(payload.get("code")) == "0":
+                    return payload.get("data", [])
+                last_err = f"code {payload.get('code')}: {sanitize_err(payload.get('msg', 'API error'))}"
+            else:
+                try:
+                    payload = r.json()
+                    last_err = f"HTTP {r.status_code} ({payload.get('code', '')}: {sanitize_err(payload.get('msg', ''))})"
+                except Exception:
+                    last_err = f"HTTP {r.status_code}"
+        except Exception as e:
+            last_err = type(e).__name__
+    raise RuntimeError(f"Chyba autentizace nebo připojení k účtu ({last_err})")
+
+
+@st.cache_data(ttl=30)
+def fetch_trading_stocks(usd_czk: float) -> list[dict]:
+    """Načte akcie z obchodního účtu (/api/v5/account/balance), bez fiat/stablecoinů a drobků < 20 Kč."""
+    data = okx_private_get("/api/v5/account/balance", timeout=10)
+    if not data:
+        return []
+
+    details = data[0].get("details", []) or []
+    out: list[dict] = []
+    for d in details:
+        ticker = str(d.get("ccy", "") or "").strip()
+        if not ticker or ticker.upper() in IGNORED_CCYS:
+            continue
+
+        qty = safe_float(d.get("eq"), 0.0)
+        if qty <= 0:
+            qty = safe_float(d.get("cashBal"), 0.0)
+        if qty <= 0:
+            continue
+
+        eq_usd = safe_float(d.get("eqUsd"), 0.0)
+        value_czk = eq_usd * usd_czk
+        if value_czk < DUST_THRESHOLD_CZK:
+            continue
+
+        price_usd = (eq_usd / qty) if qty > 0 else 0.0
+
+        avg_usd = safe_float(d.get("openAvgPx"), 0.0)
+        if avg_usd <= 0:
+            avg_usd = safe_float(d.get("accAvgPx"), 0.0)
+
+        has_avg = avg_usd > 0
+        if has_avg:
+            invested_czk = qty * avg_usd * usd_czk
+            pnl_czk = value_czk - invested_czk
+            pnl_pct = (pnl_czk / invested_czk * 100.0) if invested_czk > 0 else 0.0
+        else:
+            invested_czk = value_czk
+            pnl_czk = 0.0
+            pnl_pct = 0.0
+
+        out.append(
+            {
+                "ticker": ticker,
+                "name": ticker,
+                "qty": qty,
+                "avg_usd": avg_usd,
+                "has_avg": has_avg,
+                "price_usd": price_usd,
+                "invested_czk": invested_czk,
+                "value_czk": value_czk,
+                "pnl_czk": pnl_czk,
+                "pnl_pct": pnl_pct,
+            }
+        )
+
+    out.sort(key=lambda x: x["value_czk"], reverse=True)
+    return out
+
+
+@st.cache_data(ttl=60)
+def fetch_trading_pnl_closed() -> dict:
+    """Načte čisté realizované PnL uzavřených pozic od 1. 1. 2027 00:00 UTC + offset ze secrets."""
+    realized_usd = 0.0
+    closed_count = 0
+    seen_keys: set[tuple[str, str, str]] = set()
+    after_cursor: str | None = None
+
+    for _ in range(30):
+        params: dict[str, str] = {"limit": "100"}
+        if after_cursor:
+            params["after"] = after_cursor
+
+        rows = okx_private_get("/api/v5/account/positions-history", params=params, timeout=10)
+        if not rows:
+            break
+
+        reached_cutoff = False
+        for row in rows:
+            u_time_str = str(row.get("uTime", "") or "")
+            u_time_ms = int(safe_float(u_time_str, 0.0))
+            if u_time_ms < TRADING_PNL_START_MS:
+                reached_cutoff = True
+                continue
+
+            dedup_key = (
+                str(row.get("posId", "") or ""),
+                u_time_str,
+                str(row.get("cTime", "") or ""),
+            )
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            realized_usd += safe_float(row.get("realizedPnl"), 0.0)
+            closed_count += 1
+
+        if reached_cutoff or len(rows) < 100:
+            break
+
+        next_cursor = str(rows[-1].get("uTime", "") or "")
+        if not next_cursor or next_cursor == after_cursor:
+            break
+        after_cursor = next_cursor
+
+    offset_usd = get_trading_pnl_offset_usd()
+    total_usd = realized_usd + offset_usd
+    return {
+        "realized_usd": realized_usd,
+        "offset_usd": offset_usd,
+        "total_usd": total_usd,
+        "closed_count": closed_count,
+    }
 
 
 @st.cache_data(ttl=15)
@@ -546,6 +789,7 @@ def get_demo_stocks(usd_czk: float) -> list[dict]:
                 "name": name,
                 "qty": qty,
                 "avg_usd": avg_usd,
+                "has_avg": True,
                 "price_usd": px_usd,
                 "invested_czk": invested_czk,
                 "value_czk": value_czk,
@@ -583,6 +827,25 @@ def fmt_compact_btc(val: float, signed: bool = False) -> str:
     if a >= 1000:
         return f"{sign}{a / 1000.0:.2f}k"
     return f"{sign}{a:,.0f}".replace(",", " ")
+
+
+def fmt_qty(val: float) -> str:
+    if val < 0.01:
+        return f"{val:.4f}"
+    return f"{val:.3f}"
+
+
+def fmt_price_usd(val: float) -> str:
+    dec = 2 if val < 10 else 1
+    return fmt_usd(val, dec)
+
+
+def plural_cs(n: int, one: str, few: str, many: str) -> str:
+    if n == 1:
+        return f"{n} {one}"
+    if 2 <= n <= 4:
+        return f"{n} {few}"
+    return f"{n} {many}"
 
 
 def cls_sign(val: float) -> str:
@@ -689,10 +952,35 @@ render_html(
 )
 
 # ==============================================================================
-# 3. CELKOVÉ PORTFOLIO (PŘIPRAVENO PRO BTC + 6–7+ AKCIÍ)
+# 3. CELKOVÉ PORTFOLIO (BTC + AKCIE Z OBCHODNÍHO ÚČTU)
 # ==============================================================================
-show_demo = st.toggle("👁️ Náhled vzhledu se 7 akciemi (jen ukázka)", value=False)
-stock_positions = get_demo_stocks(usd_czk) if show_demo else []
+api_connected = False
+api_error: str | None = None
+live_stocks: list[dict] = []
+trading_pnl_data: dict | None = None
+trading_pnl_error: str | None = None
+
+if get_api_credentials() is not None:
+    try:
+        live_stocks = fetch_trading_stocks(usd_czk)
+        api_connected = True
+    except Exception as e:
+        api_error = str(e)
+
+    if api_connected:
+        try:
+            trading_pnl_data = fetch_trading_pnl_closed()
+        except Exception as e:
+            trading_pnl_error = str(e)
+
+if api_connected:
+    show_demo = False
+    stock_positions = live_stocks
+else:
+    if api_error:
+        st.warning(f"Nepodařilo se načíst data z obchodního účtu: {api_error}")
+    show_demo = st.toggle("👁️ Náhled vzhledu se 7 akciemi (jen ukázka)", value=False)
+    stock_positions = get_demo_stocks(usd_czk) if show_demo else []
 
 stocks_value_czk = sum(s["value_czk"] for s in stock_positions)
 stocks_invested_czk = sum(s["invested_czk"] for s in stock_positions)
@@ -705,7 +993,7 @@ total_pnl_pct = (total_pnl_czk / total_invested_czk * 100.0) if total_invested_c
 btc_share_pct = (btc_value_czk / total_value_czk * 100.0) if total_value_czk > 0 else 100.0
 stk_share_pct = max(0.0, 100.0 - btc_share_pct)
 
-mode_meta = "UKÁZKA" if show_demo else "REÁLNÝ STAV"
+mode_meta = "LIVE" if api_connected else ("UKÁZKA" if show_demo else "REÁLNÝ STAV")
 render_html(
     f"""
     <div class="sec-head">
@@ -717,6 +1005,13 @@ render_html(
 
 pnl_cls = cls_sign(total_pnl_czk)
 btc_pnl_cls = cls_sign(btc_pnl_czk)
+assets_count = 1 + len(stock_positions)
+assets_label = plural_cs(assets_count, "aktivum", "aktiva celkem", "aktiv celkem")
+inv_sub = (
+    f"BTC {fmt_czk(FIXED_BTC_INVESTED_CZK)} • Akcie {fmt_czk(stocks_invested_czk)}"
+    if stocks_invested_czk > 0
+    else f"BTC {fmt_czk(FIXED_BTC_INVESTED_CZK)}"
+)
 
 render_html(
     f"""
@@ -724,7 +1019,7 @@ render_html(
         <div class="kpi">
             <div class="kpi-lbl">Skutečná bilance</div>
             <div class="kpi-val">{fmt_czk(total_value_czk)}</div>
-            <div class="kpi-sub muted">{1 + len(stock_positions)} {'aktivum' if not stock_positions else 'aktiv celkem'}</div>
+            <div class="kpi-sub muted">{assets_label}</div>
         </div>
         <div class="kpi">
             <div class="kpi-lbl">Celkové PnL</div>
@@ -734,7 +1029,7 @@ render_html(
         <div class="kpi">
             <div class="kpi-lbl">Investovaná částka</div>
             <div class="kpi-val">{fmt_czk(total_invested_czk)}</div>
-            <div class="kpi-sub muted">BTC {fmt_czk(FIXED_BTC_INVESTED_CZK)}</div>
+            <div class="kpi-sub muted">{inv_sub}</div>
         </div>
         <div class="kpi">
             <div class="kpi-lbl">BTC AVG cena</div>
@@ -799,7 +1094,13 @@ render_html(
 # ==============================================================================
 # 5. POZICE — AKCIE
 # ==============================================================================
-stk_meta = f"{len(stock_positions)} pozic • UKÁZKA" if show_demo else "Čeká na API (Krok 2)"
+if api_connected:
+    stk_meta = f"{plural_cs(len(stock_positions), 'pozice', 'pozice', 'pozic')} • LIVE"
+elif show_demo:
+    stk_meta = f"{plural_cs(len(stock_positions), 'pozice', 'pozice', 'pozic')} • UKÁZKA"
+else:
+    stk_meta = "Čeká na API klíče"
+
 render_html(
     f"""
     <div class="sec-head">
@@ -812,35 +1113,115 @@ render_html(
 if stock_positions:
     rows_html = []
     for s in sorted(stock_positions, key=lambda x: x["value_czk"], reverse=True):
-        s_cls = cls_sign(s["pnl_czk"])
-        short_badge = s["ticker"].lstrip("x")[:4]
+        has_avg = bool(s.get("has_avg", True) and s["avg_usd"] > 0)
+        s_cls = cls_sign(s["pnl_czk"]) if has_avg else "neu"
+        stripped = s["ticker"].lstrip("x") or s["ticker"]
+        short_badge = html_escape(stripped[:4].upper())
+        ticker_safe = html_escape(s["ticker"])
         share = (s["value_czk"] / total_value_czk * 100.0) if total_value_czk > 0 else 0.0
         demo_tag = '<span class="tag-demo">DEMO</span>' if show_demo else ""
+        avg_str = fmt_price_usd(s["avg_usd"]) if has_avg else "—"
+        pnl_str = (
+            f"{fmt_czk(s['pnl_czk'], signed=True)} ({s['pnl_pct']:+.1f}%)"
+            if has_avg
+            else "—"
+        )
         rows_html.append(
             f"""
             <div class="asset-row">
                 <div class="asset-left">
                     <div class="asset-icon ico-stk">{short_badge}</div>
                     <div style="min-width:0;">
-                        <div class="asset-name">{s['ticker']} {demo_tag}</div>
-                        <div class="asset-sub">{s['qty']:.3f} ks • AVG {fmt_usd(s['avg_usd'], 1)} • Trh {fmt_usd(s['price_usd'], 1)} • {share:.1f}%</div>
+                        <div class="asset-name">{ticker_safe} {demo_tag}</div>
+                        <div class="asset-sub">{fmt_qty(s['qty'])} ks • AVG {avg_str} • Trh {fmt_price_usd(s['price_usd'])} • {share:.1f}%</div>
                     </div>
                 </div>
                 <div class="asset-right">
                     <div class="asset-val">{fmt_czk(s['value_czk'])}</div>
-                    <div class="asset-pnl {s_cls}">{fmt_czk(s['pnl_czk'], signed=True)} ({s['pnl_pct']:+.1f}%)</div>
+                    <div class="asset-pnl {s_cls}">{pnl_str}</div>
                 </div>
             </div>
             """
         )
     render_html(f'<div class="asset-list">{"".join(rows_html)}</div>')
+elif api_connected:
+    render_html(
+        """
+        <div class="empty-box">
+            <b>Obchodní účet připojen — zatím bez akcií</b><br/>
+            Na obchodním účtu momentálně nejsou žádné akcie v hodnotě nad 20 Kč.
+            Jakmile nakoupíš, zobrazí se zde automaticky s počtem kusů, AVG cenou, hodnotou v Kč a PnL.
+        </div>
+        """
+    )
 else:
     render_html(
         """
         <div class="empty-box">
             <b>Zatím bez napojení na API</b><br/>
-            V kroku 2 připojíme nový Read-only API klíč a všechny tvoje nakoupené akcie
-            (6, 7 i více) se tady automaticky zobrazí s počtem kusů, AVG cenou, hodnotou v Kč a PnL.
+            Po nastavení Read-only API klíčů se všechny nakoupené akcie z obchodního účtu
+            automaticky zobrazí s počtem kusů, AVG cenou, hodnotou v Kč a PnL.
+        </div>
+        """
+    )
+
+# ==============================================================================
+# 6. TRADING PNL — UZAVŘENÉ POZICE (ODDĚLENĚ OD CELKOVÉHO PORTFOLIA)
+# ==============================================================================
+render_html(
+    """
+    <div class="sec-head">
+        <div class="sec-title">Trading PnL • Uzavřené pozice</div>
+        <div class="sec-meta">Od 1. 1. 2027 UTC</div>
+    </div>
+    """
+)
+
+if api_connected and trading_pnl_data is not None:
+    tpnl_usd = trading_pnl_data["total_usd"]
+    tpnl_czk = tpnl_usd * usd_czk
+    tpnl_cls = cls_sign(tpnl_usd)
+    tpnl_pill = pill_sign(tpnl_usd)
+    closed_cnt = trading_pnl_data["closed_count"]
+    offset_usd = trading_pnl_data["offset_usd"]
+    offset_part = (
+        f" • Offset {fmt_usd(offset_usd, 2, signed=True)}"
+        if abs(offset_usd) > 1e-9
+        else ""
+    )
+
+    render_html(
+        f"""
+        <div class="card">
+            <div class="tpnl-top">
+                <div>
+                    <div class="kpi-lbl" style="margin-bottom:0.2rem;">Čisté realizované PnL</div>
+                    <div class="tpnl-main {tpnl_cls}">{fmt_czk(tpnl_czk, signed=True)}</div>
+                </div>
+                <div class="{tpnl_pill}">{fmt_usd(tpnl_usd, 2, signed=True)}</div>
+            </div>
+            <div class="tpnl-foot">
+                <span>{plural_cs(closed_cnt, 'uzavřená pozice', 'uzavřené pozice', 'uzavřených pozic')}{offset_part}</span>
+                <span>Mimo Celkové PnL</span>
+            </div>
+        </div>
+        """
+    )
+elif trading_pnl_error:
+    render_html(
+        f"""
+        <div class="empty-box">
+            <b>Nepodařilo se načíst historii uzavřených pozic</b><br/>
+            {html_escape(trading_pnl_error)}
+        </div>
+        """
+    )
+else:
+    render_html(
+        """
+        <div class="empty-box">
+            <b>Trading PnL čeká na API připojení</b><br/>
+            Po připojení se zde zobrazí čisté realizované PnL uzavřených pozic od 1. 1. 2027 UTC v Kč i USD.
         </div>
         """
     )
