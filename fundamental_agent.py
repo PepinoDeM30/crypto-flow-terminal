@@ -1,27 +1,43 @@
-"""Sdílený Fundamentální AI Agent (Gemini 3.5 Flash-Lite + živé Google News & Yahoo Finance RSS).
+"""Sdílený Fundamentální AI Agent (yfinance tvrdá data + PEAD + živé RSS + Gemini 3.5 Flash-Lite).
 
 Používá se jak v mobilní Streamlit aplikaci (app.py), tak v automatickém
 denním Telegram radaru (daily_radar.py) bez závislosti na Streamlit a bez
-nutnosti placeného API tarifu (100% zdarma na Gemini Free Tier + veřejné RSS).
+nutnosti placeného API tarifu (100% zdarma).
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import escape as html_escape
 from html import unescape as html_unescape
+import math
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import quote_plus
 import xml.etree.ElementTree as ET
+import pandas as pd
 import requests
 
+try:
+    import yfinance as yf
+except Exception:  # pragma: no cover
+    yf = None  # type: ignore[assignment]
+
+try:
+    from zoneinfo import ZoneInfo
+
+    US_EASTERN_TZ = ZoneInfo("America/New_York")
+except Exception:
+    US_EASTERN_TZ = timezone(timedelta(hours=-5))
+
 # ==============================================================================
-# SLEDOVANÝ WATCHLIST — PŘESNÝCH 19 FIREM (STRIKTNÍ PŘIŘAZENÍ + RSS DOTAZY)
+# SLEDOVANÝ WATCHLIST — PŘESNÝCH 19 FIREM (STRIKTNÍ PŘIŘAZENÍ + RSS/YF DOTAZY)
 # ==============================================================================
 # (ticker, zobrazovaný název, upřesnění pro AI, Google News RSS dotaz, Yahoo Finance symbol nebo None)
 WATCHLIST_SPECS: list[tuple[str, str, str, str, str | None]] = [
@@ -121,7 +137,7 @@ WATCHLIST_SPECS: list[tuple[str, str, str, str, str | None]] = [
         "Anthropic",
         "Anthropic PBC (AI společnost, tvůrce modelů Claude)",
         '"Anthropic" ("Claude" OR IPO OR valuation OR revenue OR funding OR lockup OR Amazon OR Google)',
-        None,  # Záměrně None: zabrání kolizi s nesouvisejícími burzovními tickery
+        None,  # Záměrně None: neveřejná firma bez burzovních výkazů
     ),
     (
         "AMZN",
@@ -160,7 +176,6 @@ WATCHLIST_SPECS: list[tuple[str, str, str, str, str | None]] = [
     ),
 ]
 
-# Zpětně kompatibilní 3-prvkový seznam pro UI
 WATCHLIST: list[tuple[str, str, str]] = [
     (t, name, note) for t, name, note, _, _ in WATCHLIST_SPECS
 ]
@@ -169,7 +184,8 @@ WATCHLIST_MAP: dict[str, tuple[str, str, str, str | None]] = {
     t: (name, note, gq, ysym) for t, name, note, gq, ysym in WATCHLIST_SPECS
 }
 
-# Nová IPO / firmy se zvýšeným dohledem na lockup expirace a ředění
+# Neveřejné / nově IPO firmy bez standardních burzovních výkazů na Yahoo Finance
+PRIVATE_TICKERS: set[str] = {"SPCX", "ANT"}
 IPO_LOCKUP_TICKERS: set[str] = {"SPCX", "ANT"}
 
 # Makro dotazy pro živé RSS (Yahoo Finance indexy + Google News)
@@ -181,7 +197,7 @@ MACRO_NEWS_QUERIES: tuple[tuple[str, str], ...] = (
     ),
 )
 
-# Bezplatné modely Gemini Flash na generativelanguage.googleapis.com (primárně ověřený gemini-3.5-flash-lite)
+# Bezplatné modely Gemini Flash na generativelanguage.googleapis.com
 DEFAULT_FLASH_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
@@ -204,14 +220,25 @@ Dodržuj BEZ VÝJIMKY tato pravidla:
 1. Piš VÝHRADNĚ česky, věcně, konkrétně a bez omáčky (žádné zdvořilostní úvody ani závěry).
 2. ZÁKAZ technické analýzy: nikdy nezmiňuj grafy, supporty, rezistence, RSI, MACD, klouzavé průměry, trendové čáry, cenové formace ani technické indikátory.
 3. ZÁKAZ investičních doporučení: nikdy nepoužívej rady typu „kup“, „prodej“, „drž“, „přikup“, „redukuj“, „atraktivní nákupní příležitost“ apod. Obchodní rozhodnutí jsou čistě na uživateli.
-4. Vycházej především z přiložených ŽIVÝCH RSS zpráv (Google News + Yahoo Finance) s jejich přesnými daty. Nikdy si nevymýšlej zprávy, události ani data earnings. Pokud pro danou firmu v přiložených zprávách za posledních 7–14 dní není žádná zásadní fundamentální zpráva, napiš to jasně a věcně (např. „Bez zásadních fundamentálních zpráv v posledních 14 dnech“).
-5. Striktně dodržuj přiřazení firem k tickerům:
+4. Pracuj výhradně s přiloženými tvrdými daty (yfinance: valuace, marže, růst, FCF, kalendář earnings, historie PEAD) a přiloženými živými RSS zprávami. Nikdy si nevymýšlej čísla, data earnings ani zprávy. Pokud pro danou firmu v přiložených zprávách za posledních 7–14 dní není zásadní novinka, uveď to věcně.
+5. U firem s blížícími se Earnings do 14 dní na ně vždy jasně upozorni (včetně přesného data a počtu dnů) a v radaru použij semafor 🔴.
+6. Striktně dodržuj přiřazení firem a u každé firmy vždy vypiš přesný ticker v zadání:
    - SPCX = výhradně SpaceX (včetně xAI), NIKDY nezaměňovat se SPAC ETF!
    - ANT = výhradně Anthropic (AI společnost, tvůrce Claude).
    - SNDK = výhradně SanDisk Corporation.
+   - VRT = vždy vypisuj jako VRT (Vertiv), nikdy jen samotné Vertiv.
 """
 
+# Lehká in-memory TTL cache pro yfinance data (sdílená pro CLI/skripty)
+_YF_CACHE_LOCK = threading.Lock()
+_YF_METRICS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_YF_PEAD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+DEFAULT_YF_CACHE_TTL = 3600
 
+
+# ==============================================================================
+# POMOCNÉ FUNKCE — NORMALIZACE, ČASOVÉ ZÓNY A ČESKÉ FORMÁTOVÁNÍ
+# ==============================================================================
 def normalize_stock_ticker(raw_ticker: str) -> str:
     """Normalizuje ticker z obchodního účtu (např. tokenizovaný prefix 'xASML' -> 'ASML')."""
     t = str(raw_ticker or "").strip()
@@ -220,6 +247,15 @@ def normalize_stock_ticker(raw_ticker: str) -> str:
     if len(t) > 1 and t[0] == "x" and t[1:].upper() == t[1:]:
         return t[1:].upper()
     return t.upper()
+
+
+def is_private_ticker(ticker: str) -> bool:
+    norm = normalize_stock_ticker(ticker)
+    if norm in PRIVATE_TICKERS:
+        return True
+    if norm in WATCHLIST_MAP and WATCHLIST_MAP[norm][3] is None:
+        return True
+    return False
 
 
 def build_selectable_tickers(held_tickers: list[str] | None = None) -> list[tuple[str, str]]:
@@ -237,8 +273,772 @@ def build_selectable_tickers(held_tickers: list[str] | None = None) -> list[tupl
     return options
 
 
+def _today_us_date() -> date:
+    return datetime.now(US_EASTERN_TZ).date()
+
+
 def _today_iso_cs() -> str:
     return datetime.now(timezone.utc).strftime("%d. %m. %Y")
+
+
+def _safe_num(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _to_eastern_dt(val: Any) -> datetime | None:
+    """Bezpečně převede libovolné datum/Timestamp/epoch z yfinance na tz-aware US/Eastern datetime."""
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+
+    try:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if not math.isfinite(float(val)) or float(val) <= 0:
+                return None
+            # Millisekundy vs sekundy
+            sec = float(val) / 1000.0 if float(val) > 1e11 else float(val)
+            return datetime.fromtimestamp(sec, tz=timezone.utc).astimezone(US_EASTERN_TZ)
+
+        if isinstance(val, pd.Timestamp):
+            if val.tzinfo is not None:
+                return val.tz_convert(US_EASTERN_TZ).to_pydatetime()
+            return val.to_pydatetime().replace(tzinfo=US_EASTERN_TZ)
+
+        if isinstance(val, datetime):
+            if val.tzinfo is not None:
+                return val.astimezone(US_EASTERN_TZ)
+            return val.replace(tzinfo=US_EASTERN_TZ)
+
+        if isinstance(val, date):
+            return datetime(val.year, val.month, val.day, 0, 0, tzinfo=US_EASTERN_TZ)
+
+        ts = pd.to_datetime(val, errors="coerce")
+        if pd.isna(ts):
+            return None
+        if getattr(ts, "tzinfo", None) is not None:
+            return ts.tz_convert(US_EASTERN_TZ).to_pydatetime()
+        return ts.to_pydatetime().replace(tzinfo=US_EASTERN_TZ)
+    except Exception:
+        return None
+
+
+def _to_naive_date(val: Any) -> date | None:
+    dt = _to_eastern_dt(val)
+    return dt.date() if dt is not None else None
+
+
+def _days_cs(days: int) -> str:
+    if days == 0:
+        return "dnes"
+    if days == 1:
+        return "zítra"
+    if 2 <= days <= 4:
+        return f"za {days} dny"
+    return f"za {days} dní"
+
+
+def fmt_pct_cs(val: float | None, decimals: int = 1, signed: bool = False) -> str:
+    num = _safe_num(val)
+    if num is None:
+        return "—"
+    sign = "+" if (signed and num > 0) else ""
+    s = f"{sign}{num:.{decimals}f}".replace(".", ",")
+    return f"{s} %"
+
+
+def fmt_pe_cs(val: float | None, decimals: int = 1) -> str:
+    num = _safe_num(val)
+    if num is None or num <= 0:
+        return "—"
+    if decimals == 0:
+        return f"{num:.0f}x"
+    return f"{num:.{decimals}f}x".replace(".", ",")
+
+
+def fmt_usd_billions_cs(val: float | None) -> str:
+    """Formátuje částku v USD do mld. USD (nebo mil. USD u malých hodnot)."""
+    num = _safe_num(val)
+    if num is None:
+        return "—"
+    sign = "-" if num < 0 else ""
+    a = abs(num)
+    if a >= 1e9:
+        bn = a / 1e9
+        dec = 1 if bn < 100 else 0
+        return f"{sign}${bn:.{dec}f} mld.".replace(".", ",")
+    if a >= 1e6:
+        mln = a / 1e6
+        return f"{sign}${mln:.0f} mil."
+    return f"{sign}${a:,.0f}".replace(",", " ")
+
+
+def fmt_cash_vs_debt_cs(cash: float | None, debt: float | None) -> str:
+    c_num = _safe_num(cash)
+    d_num = _safe_num(debt)
+    if c_num is None and d_num is None:
+        return "—"
+    return f"{fmt_usd_billions_cs(c_num)} / {fmt_usd_billions_cs(d_num)}"
+
+
+def fmt_earnings_date_cs(
+    earnings_dt: date | None,
+    today: date | None = None,
+    *,
+    short: bool = False,
+) -> tuple[str, int | None]:
+    if earnings_dt is None:
+        return "—", None
+    ref = today or _today_us_date()
+    days = (earnings_dt - ref).days
+    if short:
+        return f"{earnings_dt.day}.{earnings_dt.month}.", days
+    base = f"{earnings_dt.day}. {earnings_dt.month}."
+    if days >= 0:
+        return f"{base} ({_days_cs(days)})", days
+    return base, days
+
+
+def format_telegram_metrics_tag(metric: dict[str, Any] | None) -> str:
+    """Sestaví stručný faktický štítek pro Telegram, např. [Fwd P/E 28x | -9% z High | Ern 28.1.]."""
+    if not metric or metric.get("is_private"):
+        return ""
+    parts: list[str] = []
+
+    fwd_pe = _safe_num(metric.get("forward_pe"))
+    if fwd_pe is not None and fwd_pe > 0:
+        parts.append(f"Fwd P/E {fwd_pe:.0f}x")
+
+    from_high = _safe_num(metric.get("pct_from_52w_high"))
+    if from_high is not None:
+        parts.append(f"{from_high:+.0f}% z High".replace("+0%", "0%"))
+
+    ern_date = metric.get("next_earnings_date")
+    if isinstance(ern_date, date):
+        short_d, days = fmt_earnings_date_cs(ern_date, short=True)
+        if days is not None and 0 <= days <= 14:
+            parts.append(f"Ern {short_d} ({_days_cs(days)})")
+        else:
+            parts.append(f"Ern {short_d}")
+
+    if not parts:
+        return ""
+    return f"[{' | '.join(parts)}]"
+
+
+# ==============================================================================
+# YFINANCE — TVRDÁ FUNDAMENTÁLNÍ DATA A KALENDÁŘ EARNINGS
+# ==============================================================================
+def _extract_next_earnings_date(
+    yf_ticker: Any,
+    info: dict[str, Any],
+    today: date,
+) -> date | None:
+    """Bezpečně najde nejbližší budoucí datum earnings (>= today) napříč zdroji yfinance."""
+    candidates: list[date] = []
+
+    # 1) ticker.calendar (může být dict nebo DataFrame)
+    try:
+        cal = yf_ticker.calendar
+        if isinstance(cal, dict):
+            raw_dates = cal.get("Earnings Date")
+            if isinstance(raw_dates, (list, tuple)):
+                for item in raw_dates:
+                    d = _to_naive_date(item)
+                    if d is not None:
+                        candidates.append(d)
+            else:
+                d = _to_naive_date(raw_dates)
+                if d is not None:
+                    candidates.append(d)
+        elif isinstance(cal, pd.DataFrame) and not cal.empty:
+            if "Earnings Date" in cal.index:
+                for val in cal.loc["Earnings Date"].values.flatten():
+                    d = _to_naive_date(val)
+                    if d is not None:
+                        candidates.append(d)
+            elif "Earnings Date" in cal.columns:
+                for val in cal["Earnings Date"].values.flatten():
+                    d = _to_naive_date(val)
+                    if d is not None:
+                        candidates.append(d)
+    except Exception:
+        pass
+
+    # 2) info timestamps (velmi rychlé, nevyžaduje další HTTP request)
+    for k in ("earningsTimestampStart", "earningsTimestamp", "earningsCallTimestampStart"):
+        d = _to_naive_date(info.get(k))
+        if d is not None:
+            candidates.append(d)
+
+    future = sorted(d for d in candidates if d >= today)
+    if future:
+        return future[0]
+
+    # 3) Fallback přes get_earnings_dates (jen pokud calendar i info mlčí)
+    try:
+        edf = yf_ticker.get_earnings_dates(limit=8)
+        if isinstance(edf, pd.DataFrame) and not edf.empty:
+            for idx_val in edf.index:
+                d = _to_naive_date(idx_val)
+                if d is not None and d >= today:
+                    future.append(d)
+            if future:
+                return sorted(future)[0]
+    except Exception:
+        pass
+
+    return None
+
+
+def _empty_metric_record(ticker: str, *, is_private: bool = False) -> dict[str, Any]:
+    norm = normalize_stock_ticker(ticker)
+    name = WATCHLIST_MAP[norm][0] if norm in WATCHLIST_MAP else norm
+    return {
+        "ticker": norm,
+        "name": name,
+        "is_private": is_private,
+        "price": None,
+        "high_52w": None,
+        "pct_from_52w_high": None,
+        "next_earnings_date": None,
+        "days_to_earnings": None,
+        "earnings_display": "—",
+        "forward_pe": None,
+        "trailing_pe": None,
+        "revenue_growth_yoy": None,
+        "gross_margin": None,
+        "operating_margin": None,
+        "free_cash_flow": None,
+        "total_cash": None,
+        "total_debt": None,
+        "fetched_at": datetime.now(timezone.utc),
+    }
+
+
+def fetch_ticker_hard_metrics(
+    ticker: str,
+    *,
+    cache_ttl: int = DEFAULT_YF_CACHE_TTL,
+) -> dict[str, Any]:
+    """Stáhne tvrdé fundamentální metriky a nejbližší earnings pro 1 akcii přes yfinance."""
+    norm = normalize_stock_ticker(ticker)
+    if not norm:
+        return _empty_metric_record(ticker)
+
+    if is_private_ticker(norm):
+        return _empty_metric_record(norm, is_private=True)
+
+    now_ts = time.time()
+    if cache_ttl > 0:
+        with _YF_CACHE_LOCK:
+            cached = _YF_METRICS_CACHE.get(norm)
+            if cached and (now_ts - cached[0]) < cache_ttl:
+                return dict(cached[1])
+
+    rec = _empty_metric_record(norm, is_private=False)
+    if yf is None:
+        return rec
+
+    yahoo_sym = WATCHLIST_MAP[norm][3] if norm in WATCHLIST_MAP else norm
+    if not yahoo_sym:
+        rec["is_private"] = True
+        return rec
+
+    today = _today_us_date()
+    try:
+        t = yf.Ticker(yahoo_sym)
+        info: dict[str, Any] = {}
+        try:
+            raw_info = t.info
+            if isinstance(raw_info, dict):
+                info = raw_info
+        except Exception:
+            info = {}
+
+        price = _safe_num(info.get("currentPrice")) or _safe_num(info.get("regularMarketPrice"))
+        high_52w = _safe_num(info.get("fiftyTwoWeekHigh"))
+
+        # Rychlý fallback z fast_info, pokud info nevrátilo cenu nebo 52T High
+        if price is None or high_52w is None:
+            try:
+                fi = t.fast_info
+                if fi is not None:
+                    if price is None:
+                        price = _safe_num(fi.get("last_price") if hasattr(fi, "get") else getattr(fi, "last_price", None))
+                    if high_52w is None:
+                        high_52w = _safe_num(fi.get("year_high") if hasattr(fi, "get") else getattr(fi, "year_high", None))
+            except Exception:
+                pass
+
+        # Finální fallback z 1Y historie
+        if price is None or high_52w is None:
+            try:
+                h1y = t.history(period="1y", interval="1d", auto_adjust=False)
+                if isinstance(h1y, pd.DataFrame) and not h1y.empty:
+                    if price is None and "Close" in h1y.columns:
+                        c_ser = h1y["Close"].iloc[:, 0] if isinstance(h1y["Close"], pd.DataFrame) else h1y["Close"]
+                        c_drop = c_ser.dropna()
+                        if not c_drop.empty:
+                            price = _safe_num(c_drop.iloc[-1])
+                    if high_52w is None and "High" in h1y.columns:
+                        h_ser = h1y["High"].iloc[:, 0] if isinstance(h1y["High"], pd.DataFrame) else h1y["High"]
+                        h_drop = h_ser.dropna()
+                        if not h_drop.empty:
+                            high_52w = _safe_num(h_drop.max())
+            except Exception:
+                pass
+
+        pct_from_high = None
+        if price is not None and high_52w is not None and high_52w > 0:
+            pct_from_high = ((price - high_52w) / high_52w) * 100.0
+
+        next_ern = _extract_next_earnings_date(t, info, today)
+        ern_disp, days_to_ern = fmt_earnings_date_cs(next_ern, today)
+
+        rev_g = _safe_num(info.get("revenueGrowth"))
+        gross_m = _safe_num(info.get("grossMargins"))
+        oper_m = _safe_num(info.get("operatingMargins"))
+
+        rec.update(
+            {
+                "price": price,
+                "high_52w": high_52w,
+                "pct_from_52w_high": pct_from_high,
+                "next_earnings_date": next_ern,
+                "days_to_earnings": days_to_ern,
+                "earnings_display": ern_disp,
+                "forward_pe": _safe_num(info.get("forwardPE")),
+                "trailing_pe": _safe_num(info.get("trailingPE")),
+                "revenue_growth_yoy": (rev_g * 100.0) if rev_g is not None else None,
+                "gross_margin": (gross_m * 100.0) if gross_m is not None else None,
+                "operating_margin": (oper_m * 100.0) if oper_m is not None else None,
+                "free_cash_flow": _safe_num(info.get("freeCashflow")),
+                "total_cash": _safe_num(info.get("totalCash")),
+                "total_debt": _safe_num(info.get("totalDebt")),
+                "fetched_at": datetime.now(timezone.utc),
+            }
+        )
+    except Exception:
+        pass
+
+    if cache_ttl > 0:
+        with _YF_CACHE_LOCK:
+            _YF_METRICS_CACHE[norm] = (now_ts, dict(rec))
+
+    return rec
+
+
+def fetch_watchlist_hard_metrics(
+    *,
+    cache_ttl: int = DEFAULT_YF_CACHE_TTL,
+    timeout_total: float = 45.0,
+) -> dict[str, dict[str, Any]]:
+    """Paralelně stáhne přehled tvrdých metrik pro všech 19 tickerů (s bezpečným timeoutem)."""
+    results: dict[str, dict[str, Any]] = {}
+    public_tickers: list[str] = []
+
+    for ticker, _, _, _, ysym in WATCHLIST_SPECS:
+        if ysym is None or ticker in PRIVATE_TICKERS:
+            results[ticker] = _empty_metric_record(ticker, is_private=True)
+        else:
+            results[ticker] = _empty_metric_record(ticker, is_private=False)
+            public_tickers.append(ticker)
+
+    if yf is None or not public_tickers:
+        return results
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {
+            pool.submit(fetch_ticker_hard_metrics, t, cache_ttl=cache_ttl): t
+            for t in public_tickers
+        }
+        try:
+            for fut in as_completed(futs, timeout=timeout_total):
+                t = futs[fut]
+                try:
+                    results[t] = fut.result(timeout=1.0)
+                except Exception:
+                    pass
+        except Exception:
+            # Pokud některé tickery nestihnou celkový timeout, vrátí se bezpečně se znakem "—"
+            pass
+
+    return results
+
+
+def get_upcoming_earnings_summary(
+    metrics_map: dict[str, dict[str, Any]],
+    within_days: int = 14,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Vrátí (earnings_do_14_dni, vsechny_nadchazejici_serazene)."""
+    upcoming: list[dict[str, Any]] = []
+    for ticker, _, _ in WATCHLIST:
+        m = metrics_map.get(ticker)
+        if not m or m.get("is_private"):
+            continue
+        days = m.get("days_to_earnings")
+        ern_date = m.get("next_earnings_date")
+        if isinstance(ern_date, date) and isinstance(days, int) and days >= 0:
+            upcoming.append(m)
+
+    upcoming.sort(key=lambda x: (x["days_to_earnings"], x["ticker"]))
+    soon = [m for m in upcoming if m["days_to_earnings"] <= within_days]
+    return soon, upcoming
+
+
+def build_watchlist_metrics_rows(metrics_map: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
+    """Sestaví čisté řádky pro srovnávací tabulku všech 19 firem v app.py."""
+    rows: list[dict[str, str]] = []
+    for ticker, name, _ in WATCHLIST:
+        m = metrics_map.get(ticker) or _empty_metric_record(ticker, is_private=is_private_ticker(ticker))
+        days = m.get("days_to_earnings")
+        ern_str = m.get("earnings_display", "—")
+        if isinstance(days, int) and 0 <= days <= 14:
+            ern_str = f"🔴 {ern_str}"
+        rows.append(
+            {
+                "Ticker": f"{ticker} ({name})",
+                "Další Earnings": ern_str,
+                "Od 52T High": fmt_pct_cs(m.get("pct_from_52w_high"), decimals=1, signed=True),
+                "Fwd P/E": fmt_pe_cs(m.get("forward_pe")),
+                "Tržby YoY": fmt_pct_cs(m.get("revenue_growth_yoy"), decimals=1, signed=True),
+                "Provozní marže": fmt_pct_cs(m.get("operating_margin"), decimals=1, signed=False),
+                "FCF": fmt_usd_billions_cs(m.get("free_cash_flow")),
+            }
+        )
+    return rows
+
+
+# ==============================================================================
+# YFINANCE — HISTORIE POSLEDNÍCH 6 EARNINGS VS. REÁLNÝ POHYB CENY (PEAD)
+# ==============================================================================
+def _extract_past_earnings_records(yf_ticker: Any, today: date) -> list[dict[str, Any]]:
+    """Extrahuje minulé earnings reporty (datum, US/Eastern čas, EPS odhad, EPS skutečnost, Beat/Miss %)."""
+    records: list[dict[str, Any]] = []
+
+    # 1) Primární zdroj: get_earnings_dates (obsahuje přesné datum i hodinu BMO/AMC + EPS)
+    edf = None
+    try:
+        edf = yf_ticker.get_earnings_dates(limit=24)
+    except Exception:
+        try:
+            edf = yf_ticker.earnings_dates
+        except Exception:
+            edf = None
+
+    if isinstance(edf, pd.DataFrame) and not edf.empty:
+        col_map = {str(c).strip().lower(): c for c in edf.columns}
+        est_col = col_map.get("eps estimate")
+        rep_col = col_map.get("reported eps")
+        surp_col = col_map.get("surprise(%)") or col_map.get("surprise %") or col_map.get("surprise")
+
+        for idx_val, row in edf.iterrows():
+            dt_et = _to_eastern_dt(idx_val)
+            if dt_et is None:
+                continue
+            r_date = dt_et.date()
+            rep_eps = _safe_num(row[rep_col]) if rep_col is not None else None
+            est_eps = _safe_num(row[est_col]) if est_col is not None else None
+            surp_raw = _safe_num(row[surp_col]) if surp_col is not None else None
+
+            # Pouze již proběhlé reporty (v minulosti a se zveřejněným EPS, nebo starší než včera)
+            if r_date > today:
+                continue
+            if r_date == today and rep_eps is None:
+                continue
+            if rep_eps is None and est_eps is None and surp_raw is None:
+                continue
+            if rep_eps is None and r_date > (today - timedelta(days=2)):
+                continue
+
+            # Přesný výpočet Beat/Miss % přímo z Reported vs Estimate (bez rizika záměny jednotek)
+            surprise_pct: float | None = None
+            if rep_eps is not None and est_eps is not None and abs(est_eps) > 1e-9:
+                surprise_pct = ((rep_eps - est_eps) / abs(est_eps)) * 100.0
+            elif surp_raw is not None:
+                surprise_pct = surp_raw
+
+            records.append(
+                {
+                    "dt_et": dt_et,
+                    "report_date": r_date,
+                    "has_time": not (dt_et.hour == 0 and dt_et.minute == 0),
+                    "eps_estimate": est_eps,
+                    "eps_actual": rep_eps,
+                    "surprise_pct": surprise_pct,
+                }
+            )
+
+    # 2) Fallback: earnings_history (pokud get_earnings_dates nic nevrátilo)
+    if not records:
+        try:
+            eh = yf_ticker.earnings_history
+            if isinstance(eh, pd.DataFrame) and not eh.empty:
+                col_map = {str(c).strip().lower(): c for c in eh.columns}
+                est_col = col_map.get("epsestimate") or col_map.get("eps estimate")
+                rep_col = col_map.get("epsactual") or col_map.get("reported eps")
+                surp_col = col_map.get("surprisepercent") or col_map.get("surprise(%)")
+
+                for idx_val, row in eh.iterrows():
+                    dt_et = _to_eastern_dt(idx_val)
+                    if dt_et is None or dt_et.date() >= today:
+                        continue
+                    rep_eps = _safe_num(row[rep_col]) if rep_col is not None else None
+                    est_eps = _safe_num(row[est_col]) if est_col is not None else None
+                    surp_raw = _safe_num(row[surp_col]) if surp_col is not None else None
+
+                    surprise_pct = None
+                    if rep_eps is not None and est_eps is not None and abs(est_eps) > 1e-9:
+                        surprise_pct = ((rep_eps - est_eps) / abs(est_eps)) * 100.0
+                    elif surp_raw is not None:
+                        # earnings_history často vrací surprisePercent jako poměr (0.05 = 5 %)
+                        surprise_pct = surp_raw * 100.0 if abs(surp_raw) < 2.0 else surp_raw
+
+                    records.append(
+                        {
+                            "dt_et": dt_et,
+                            "report_date": dt_et.date(),
+                            "has_time": False,
+                            "eps_estimate": est_eps,
+                            "eps_actual": rep_eps,
+                            "surprise_pct": surprise_pct,
+                        }
+                    )
+        except Exception:
+            pass
+
+    # Deduplikace podle data reportu (nejnovější první)
+    records.sort(key=lambda r: r["report_date"], reverse=True)
+    deduped: list[dict[str, Any]] = []
+    seen_dates: set[date] = set()
+    for r in records:
+        d = r["report_date"]
+        if d in seen_dates:
+            continue
+        seen_dates.add(d)
+        deduped.append(r)
+    return deduped
+
+
+def _classify_pead_behavior(day1_pct: float | None, week_after_pct: float | None) -> str:
+    if day1_pct is None:
+        return "—"
+    if week_after_pct is None:
+        return "Čeká na +5 dnů"
+    if abs(day1_pct) < 0.4:
+        return "Minimální reakce"
+    if abs(week_after_pct) < 0.4:
+        return "Konsolidace"
+    if (day1_pct > 0 and week_after_pct > 0) or (day1_pct < 0 and week_after_pct < 0):
+        return "Pokračování (drift)"
+    return "Návrat gapu"
+
+
+def _format_eps_beat_miss(actual: float | None, estimate: float | None, surprise_pct: float | None) -> str:
+    if surprise_pct is not None:
+        tag = "Beat" if surprise_pct > 0.05 else ("Miss" if surprise_pct < -0.05 else "In-line")
+        pct_str = fmt_pct_cs(surprise_pct, decimals=1, signed=True)
+        if actual is not None and estimate is not None:
+            a_s = f"{actual:.2f}".replace(".", ",")
+            e_s = f"{estimate:.2f}".replace(".", ",")
+            return f"{tag} {pct_str} ({a_s} vs {e_s})"
+        return f"{tag} {pct_str}"
+    if actual is not None:
+        return f"EPS {actual:.2f}".replace(".", ",")
+    return "—"
+
+
+def fetch_earnings_pead_history(
+    ticker: str,
+    *,
+    limit: int = 6,
+    cache_ttl: int = DEFAULT_YF_CACHE_TTL,
+) -> dict[str, Any]:
+    """Spočítá historii posledních 6 Earnings spojenou s reálným pohybem ceny (Den +1 a +5 obchodních dnů)."""
+    norm = normalize_stock_ticker(ticker)
+    empty_out: dict[str, Any] = {
+        "ticker": norm,
+        "is_private": is_private_ticker(norm),
+        "rows": [],
+        "avg_abs_day1_pct": None,
+        "avg_abs_day1_display": "—",
+        "note": "",
+    }
+    if not norm:
+        return empty_out
+
+    if empty_out["is_private"]:
+        empty_out["note"] = "Neveřejná firma bez burzovních výkazů a historie obchodování."
+        return empty_out
+
+    now_ts = time.time()
+    if cache_ttl > 0:
+        with _YF_CACHE_LOCK:
+            cached = _YF_PEAD_CACHE.get(norm)
+            if cached and (now_ts - cached[0]) < cache_ttl:
+                return dict(cached[1])
+
+    if yf is None:
+        empty_out["note"] = "Knihovna yfinance není dostupná."
+        return empty_out
+
+    yahoo_sym = WATCHLIST_MAP[norm][3] if norm in WATCHLIST_MAP else norm
+    if not yahoo_sym:
+        empty_out["is_private"] = True
+        empty_out["note"] = "Neveřejná firma bez burzovních výkazů."
+        return empty_out
+
+    today = _today_us_date()
+    try:
+        t = yf.Ticker(yahoo_sym)
+        hist = t.history(period="3y", interval="1d", auto_adjust=True)
+        if not isinstance(hist, pd.DataFrame) or hist.empty or "Close" not in hist.columns:
+            empty_out["note"] = "Historická cenová data nebyla pro tento ticker nalezena."
+            return empty_out
+
+        # Normalizace cenového indexu čistě na US obchodní datetime.date (tz-safe!)
+        close_col = hist["Close"].iloc[:, 0] if isinstance(hist["Close"], pd.DataFrame) else hist["Close"]
+        trading_dates: list[date] = []
+        closes: list[float] = []
+        for idx_val, close_val in close_col.items():
+            c_num = _safe_num(close_val)
+            d_val = _to_naive_date(idx_val)
+            if c_num is not None and c_num > 0 and d_val is not None:
+                if trading_dates and trading_dates[-1] == d_val:
+                    closes[-1] = c_num
+                else:
+                    trading_dates.append(d_val)
+                    closes.append(c_num)
+
+        if len(trading_dates) < 10:
+            empty_out["note"] = "Nedostatečná cenová historie pro výpočet PEAD."
+            return empty_out
+
+        past_reports = _extract_past_earnings_records(t, today)
+        rows: list[dict[str, Any]] = []
+
+        for rep in past_reports:
+            if len(rows) >= limit:
+                break
+
+            r_date: date = rep["report_date"]
+            dt_et: datetime = rep["dt_et"]
+            has_time: bool = rep["has_time"]
+
+            # Správné určení Pre-report close a Den +1 (BMO před otevřením vs AMC po zavření trhu)
+            idx_pre: int | None = None
+            idx_d1: int | None = None
+            session_tag = ""
+
+            if has_time:
+                is_amc = (dt_et.hour >= 16) or (dt_et.hour == 15 and dt_et.minute >= 55)
+                is_bmo = (dt_et.hour < 9) or (dt_et.hour == 9 and dt_et.minute < 35)
+                if is_amc:
+                    # Report po zavření -> Pre-close je poslední seance <= r_date, Den +1 je další seance
+                    pos_pre = bisect_right(trading_dates, r_date) - 1
+                    pos_d1 = pos_pre + 1
+                    session_tag = "AMC"
+                elif is_bmo:
+                    # Report před otevřením -> Den +1 je první seance >= r_date, Pre-close je předchozí seance
+                    pos_d1 = bisect_left(trading_dates, r_date)
+                    pos_pre = pos_d1 - 1
+                    session_tag = "BMO"
+                else:
+                    pos_d1 = bisect_left(trading_dates, r_date)
+                    pos_pre = pos_d1 - 1
+                    session_tag = "INTRA"
+                idx_pre, idx_d1 = pos_pre, pos_d1
+            else:
+                # Pokud Yahoo neuvede hodinu (00:00), urči BMO vs AMC podle toho, která ze dvou seancí nesla gap
+                pos_bmo_d1 = bisect_left(trading_dates, r_date)
+                pos_bmo_pre = pos_bmo_d1 - 1
+                pos_amc_pre = bisect_right(trading_dates, r_date) - 1
+                pos_amc_d1 = pos_amc_pre + 1
+
+                bmo_move = (
+                    abs((closes[pos_bmo_d1] - closes[pos_bmo_pre]) / closes[pos_bmo_pre])
+                    if (0 <= pos_bmo_pre and pos_bmo_d1 < len(closes))
+                    else -1.0
+                )
+                amc_move = (
+                    abs((closes[pos_amc_d1] - closes[pos_amc_pre]) / closes[pos_amc_pre])
+                    if (0 <= pos_amc_pre and pos_amc_d1 < len(closes))
+                    else -1.0
+                )
+                if amc_move > bmo_move and amc_move >= 0:
+                    idx_pre, idx_d1 = pos_amc_pre, pos_amc_d1
+                    session_tag = "AMC*"
+                else:
+                    idx_pre, idx_d1 = pos_bmo_pre, pos_bmo_d1
+                    session_tag = "BMO*"
+
+            if idx_pre is None or idx_d1 is None or idx_pre < 0 or idx_d1 >= len(closes):
+                continue
+
+            day1_pct = ((closes[idx_d1] - closes[idx_pre]) / closes[idx_pre]) * 100.0
+            idx_d6 = idx_d1 + 5
+            week_after_pct = (
+                ((closes[idx_d6] - closes[idx_d1]) / closes[idx_d1]) * 100.0
+                if idx_d6 < len(closes)
+                else None
+            )
+            behavior = _classify_pead_behavior(day1_pct, week_after_pct)
+
+            rows.append(
+                {
+                    "report_date": r_date,
+                    "date_display": r_date.strftime("%d. %m. %Y"),
+                    "session": session_tag,
+                    "eps_actual": rep["eps_actual"],
+                    "eps_estimate": rep["eps_estimate"],
+                    "surprise_pct": rep["surprise_pct"],
+                    "eps_display": _format_eps_beat_miss(
+                        rep["eps_actual"], rep["eps_estimate"], rep["surprise_pct"]
+                    ),
+                    "day1_pct": day1_pct,
+                    "day1_display": fmt_pct_cs(day1_pct, decimals=1, signed=True),
+                    "week_after_pct": week_after_pct,
+                    "week_after_display": fmt_pct_cs(week_after_pct, decimals=1, signed=True),
+                    "behavior": behavior,
+                }
+            )
+
+        valid_abs = [abs(r["day1_pct"]) for r in rows if r["day1_pct"] is not None]
+        avg_abs = (sum(valid_abs) / len(valid_abs)) if valid_abs else None
+        avg_disp = f"±{avg_abs:.1f} %".replace(".", ",") if avg_abs is not None else "—"
+
+        out = {
+            "ticker": norm,
+            "is_private": False,
+            "rows": rows,
+            "avg_abs_day1_pct": avg_abs,
+            "avg_abs_day1_display": avg_disp,
+            "note": "" if rows else "Historie proběhlých earnings nebyla u tohoto tickeru dostupná.",
+        }
+        if cache_ttl > 0:
+            with _YF_CACHE_LOCK:
+                _YF_PEAD_CACHE[norm] = (now_ts, dict(out))
+        return out
+    except Exception:
+        empty_out["note"] = "Nepodařilo se načíst historii earnings z Yahoo Finance."
+        return empty_out
 
 
 # ==============================================================================
@@ -295,7 +1095,6 @@ def _parse_rss_xml(
             (src_el.text or "").strip() if src_el is not None and src_el.text else source_fallback
         )
         desc = _clean_html_text(elem.findtext("description") or "", max_len=220)
-        # Google News často opakuje titulek v description — odstraň zbytečnou duplicitu
         if desc and title.lower()[:40] in desc.lower():
             desc = ""
 
@@ -383,16 +1182,10 @@ def _dedupe_articles(articles: list[dict[str, Any]], limit: int) -> list[dict[st
 
 
 def fetch_quick_radar_rss(days: int = 14) -> dict[str, Any]:
-    """Stáhne živé makro RSS + RSS zprávy pro všech 19 firem bez zahlcení Google News (429).
-
-    - Yahoo Finance RSS běží paralelně pro makro indexy + všech 17 burzovních tickerů.
-    - Google News RSS běží šetrně sériově (s krátkou pauzou) pro makro, SPCX (SpaceX/xAI),
-      ANT (Anthropic) a případné tickery, kde Yahoo vrátilo méně než 2 články.
-    """
+    """Stáhne živé makro RSS + RSS zprávy pro všech 19 firem bez zahlcení Google News (429)."""
     macro_articles: list[dict[str, Any]] = []
     ticker_articles: dict[str, list[dict[str, Any]]] = {t: [] for t, _, _ in WATCHLIST}
 
-    # 1) Paralelní stažení Yahoo Finance RSS (makro + 17 burzovních firem)
     with ThreadPoolExecutor(max_workers=8) as pool:
         yahoo_macro_fut = pool.submit(
             fetch_yahoo_finance_rss,
@@ -418,7 +1211,6 @@ def fetch_quick_radar_rss(days: int = 14) -> dict[str, Any]:
             except Exception:
                 ticker_articles[ticker] = []
 
-    # 2) Šetrné sériové stažení Google News RSS (makro + SPCX + ANT + případné mezery)
     gnews_jobs: list[tuple[str, str, int, int]] = [
         ("MACRO", query, 7, 5) for _, query in MACRO_NEWS_QUERIES
     ]
@@ -444,23 +1236,13 @@ def fetch_quick_radar_rss(days: int = 14) -> dict[str, Any]:
         uri = item["uri"]
         if uri not in seen_uris:
             seen_uris.add(uri)
-            sources.append(
-                {
-                    "title": f"[MAKRO | {item['date_str']}] {item['title']}",
-                    "uri": uri,
-                }
-            )
+            sources.append({"title": f"[MAKRO | {item['date_str']}] {item['title']}", "uri": uri})
     for ticker, _, _ in WATCHLIST:
         for item in ticker_articles.get(ticker, [])[:2]:
             uri = item["uri"]
             if uri not in seen_uris:
                 seen_uris.add(uri)
-                sources.append(
-                    {
-                        "title": f"[{ticker} | {item['date_str']}] {item['title']}",
-                        "uri": uri,
-                    }
-                )
+                sources.append({"title": f"[{ticker} | {item['date_str']}] {item['title']}", "uri": uri})
 
     total_items = len(macro_deduped) + sum(len(v) for v in ticker_articles.values())
     return {
@@ -504,7 +1286,6 @@ def fetch_detailed_ticker_rss(ticker: str) -> dict[str, Any]:
         fetch_yahoo_finance_rss(yahoo_sym, days=30, limit=10) if yahoo_sym else []
     )
 
-    # Šetrné sériové dotazy na Google News RSS bez 429
     for idx, (label, q, days) in enumerate(queries):
         if idx > 0:
             time.sleep(1.1)
@@ -532,10 +1313,40 @@ def fetch_detailed_ticker_rss(ticker: str) -> dict[str, Any]:
 
 
 # ==============================================================================
-# PROMPTY (ČESKY, VĚCNĚ, BEZ TA A BEZ RAD KUP/PRODEJ)
+# PROMPTY (TVRDÁ DATA + KALENDÁŘ EARNINGS + PEAD + ŽIVÉ RSS)
 # ==============================================================================
+def _format_hard_metrics_for_radar_prompt(metrics_map: dict[str, dict[str, Any]]) -> str:
+    lines: list[str] = ["=== TVRDÁ FUNDAMENTÁLNÍ DATA A KALENDÁŘ EARNINGS (YFINANCE) ==="]
+    soon, _ = get_upcoming_earnings_summary(metrics_map, within_days=14)
+    if soon:
+        soon_str = ", ".join(f"{m['ticker']} ({m['earnings_display']})" for m in soon)
+        lines.append(f"⚠️ EARNINGS DO 14 DNÍ (povinně označit 🔴 a zdůraznit): {soon_str}")
+    else:
+        lines.append("Žádná ze sledovaných veřejných firem nemá v datech Earnings v nejbližších 14 dnech.")
+
+    for idx, (ticker, name, _, _, _) in enumerate(WATCHLIST_SPECS, start=1):
+        m = metrics_map.get(ticker)
+        if not m or m.get("is_private"):
+            lines.append(f"{idx}. {ticker} ({name}): neveřejná firma (bez burzovních výkazů yfinance)")
+            continue
+        alert = " [⚠️ EARNINGS DO 14 DNÍ!]" if isinstance(m.get("days_to_earnings"), int) and 0 <= m["days_to_earnings"] <= 14 else ""
+        lines.append(
+            f"{idx}. {ticker} ({name}): "
+            f"Earnings={m.get('earnings_display', '—')}{alert} | "
+            f"Od 52T High={fmt_pct_cs(m.get('pct_from_52w_high'), signed=True)} | "
+            f"Fwd P/E={fmt_pe_cs(m.get('forward_pe'))} | "
+            f"Trl P/E={fmt_pe_cs(m.get('trailing_pe'))} | "
+            f"Tržby YoY={fmt_pct_cs(m.get('revenue_growth_yoy'), signed=True)} | "
+            f"Hrubá marže={fmt_pct_cs(m.get('gross_margin'))} | "
+            f"Prov. marže={fmt_pct_cs(m.get('operating_margin'))} | "
+            f"FCF={fmt_usd_billions_cs(m.get('free_cash_flow'))} | "
+            f"Hotovost/Dluh={fmt_cash_vs_debt_cs(m.get('total_cash'), m.get('total_debt'))}"
+        )
+    return "\n".join(lines)
+
+
 def _format_rss_context_for_radar(rss_bundle: dict[str, Any]) -> str:
-    lines: list[str] = ["=== ŽIVÉ MAKRO ZPRÁVY (GOOGLE NEWS RSS, POSLEDNÍCH 7 DNÍ) ==="]
+    lines: list[str] = ["=== ŽIVÉ MAKRO ZPRÁVY (YAHOO FINANCE + GOOGLE NEWS RSS, POSLEDNÍCH 7 DNÍ) ==="]
     macro_items = rss_bundle.get("macro") or []
     if macro_items:
         for it in macro_items:
@@ -543,7 +1354,7 @@ def _format_rss_context_for_radar(rss_bundle: dict[str, Any]) -> str:
     else:
         lines.append("- (Nepodařilo se načíst makro RSS zprávy.)")
 
-    lines.append("\n=== ŽIVÉ ZPRÁVY PODLE FIREM (GOOGLE NEWS + YAHOO FINANCE RSS, POSLEDNÍCH 14 DNÍ) ===")
+    lines.append("\n=== ŽIVÉ ZPRÁVY PODLE FIREM (POSLEDNÍCH 14 DNÍ) ===")
     ticker_map = rss_bundle.get("tickers") or {}
     for idx, (ticker, name, note, _, _) in enumerate(WATCHLIST_SPECS, start=1):
         lines.append(f"\n{idx}. {ticker} — {name} ({note}):")
@@ -557,14 +1368,19 @@ def _format_rss_context_for_radar(rss_bundle: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_quick_radar_prompt(rss_bundle: dict[str, Any]) -> str:
-    """Vytvoří prompt pro Rychlý radar všech 19 firem s vloženými živými RSS zprávami."""
+def build_quick_radar_prompt(
+    rss_bundle: dict[str, Any],
+    metrics_map: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Vytvoří prompt pro Rychlý radar všech 19 firem s tvrdými daty a živými RSS zprávami."""
     today = _today_iso_cs()
+    hard_block = _format_hard_metrics_for_radar_prompt(metrics_map or {})
     rss_context = _format_rss_context_for_radar(rss_bundle)
     return (
         f"Dnešní datum: {today}.\n"
-        "Níže máš čerstvě stažené živé RSS zprávy z posledních 7–14 dní (Google News RSS + Yahoo Finance RSS) "
-        "pro makro situaci a všech 19 firem mého watchlistu.\n\n"
+        "Níže máš čerstvě stažená tvrdá fundamentální data a kalendář Earnings (yfinance) "
+        "a živé RSS zprávy z posledních 7–14 dní pro makro situaci a všech 19 firem mého watchlistu.\n\n"
+        f"{hard_block}\n\n"
         f"{rss_context}\n\n"
         "ÚKOL — ZPRACUJ PŘEHLEDNÝ FUNDAMENTÁLNÍ RADAR V PŘESNĚ TOMTO FORMÁTU (ČESKY, BEZ OMÁČKY):\n\n"
         "### Makro shrnutí\n"
@@ -574,21 +1390,24 @@ def build_quick_radar_prompt(rss_bundle: dict[str, Any]) -> str:
         "### Watchlist radar (19 firem)\n"
         "Pro KAŽDOU z 19 firem v přesném pořadí (1 až 19 výše) vypiš právě jeden řádek ve formátu:\n"
         "[SEMAFOR] **TICKER (Název)** — 1–2 věcné věty o nejzásadnější fundamentální zprávě "
-        "z přiložených RSS zpráv za posledních 7–14 dní (pokud zprávy chybí nebo nic zásadního není, "
-        "uveď stručně klidový stav).\n\n"
-        "PRAVIDLA PRO SEMAFOR:\n"
-        "- 🟢 = klid / standardní nebo pozitivní fundamentální vývoj bez akutního rizika\n"
-        "- 🟡 = sledovat (důležitý katalyzátor, zakázka, produktový milník, regulační nebo makro citlivost)\n"
-        "- 🔴 = red flag (závažné riziko, zhoršení fundamentu, vyšetřování, ředění/lockup) "
-        "NEBO blížící se earnings (pokud z dat vyplývá termín v nejbližších ~14 dnech — uveď datum)\n\n"
-        "PŘIPOMÍNKA: Žádná technická analýza. Žádné rady kup/prodej. "
-        "U SPCX informuj výhradně o SpaceX včetně xAI (nikdy SPAC ETF). "
-        "Vypiš všech 19 tickerů bez jediné výjimky."
+        "za posledních 7–14 dní a případně o blížících se Earnings (pokud jsou do 14 dní, vždy je zdůrazni).\n\n"
+        "PŘÍSNÁ PRAVIDLA:\n"
+        "- Semafory: 🟢 klid / standardní či pozitivní vývoj | 🟡 sledovat (katalyzátor, zakázka, regulace) | "
+        "🔴 red flag NEBO blížící se Earnings do 14 dní.\n"
+        "- VŽDY vypiš přesný ticker i název u každé z 19 firem (např. **VRT (Vertiv)**, **SPCX (SpaceX (včetně xAI))**, **ANT (Anthropic)**).\n"
+        "- Do textové věty NEVKLÁDEJ hranaté závorky s metrikami (ty doplní systém), zaměř se čistě na věcný fundament a zprávy.\n"
+        "- ZÁKAZ technické analýzy a ZÁKAZ rad kup/prodej.\n"
+        "- U SPCX informuj výhradně o SpaceX včetně xAI (nikdy SPAC ETF). Vypiš všech 19 firem bez výjimky."
     )
 
 
-def build_detailed_fundamental_prompt(ticker: str, rss_bundle: dict[str, Any]) -> str:
-    """Vytvoří prompt pro Detailní fundamentální rozbor 1 akcie s vloženými živými RSS zprávami."""
+def build_detailed_fundamental_prompt(
+    ticker: str,
+    rss_bundle: dict[str, Any],
+    metrics: dict[str, Any] | None = None,
+    pead: dict[str, Any] | None = None,
+) -> str:
+    """Vytvoří prompt pro Detailní fundamentální rozbor 1 akcie s tvrdými daty, PEAD a živými RSS."""
     today = _today_iso_cs()
     norm = normalize_stock_ticker(ticker)
     if norm in WATCHLIST_MAP:
@@ -601,12 +1420,44 @@ def build_detailed_fundamental_prompt(ticker: str, rss_bundle: dict[str, Any]) -
     extra_risk_rule = ""
     if norm in IPO_LOCKUP_TICKERS:
         extra_risk_rule = (
-            " ZVLÁŠTNÍ POŽADAVEK PRO TUTO FIRMU (nové IPO / nedávný vstup na burzu / privátní kola): "
+            " ZVLÁŠTNÍ POŽADAVEK PRO TUTO FIRMU (neveřejná firma / nové IPO): "
             "explicitně vyhodnoť stav lockup expirací, riziko ředění akcií (dilution), "
             "insider prodeje a kapitálovou/valuační strukturu."
         )
 
-    rss_lines: list[str] = [f"=== ŽIVÉ RSS ZPRÁVY PRO {norm} ({company_name}) ==="]
+    # Blok tvrdých metrik + PEAD
+    hard_lines: list[str] = [f"=== TVRDÁ FUNDAMENTÁLNÍ DATA (YFINANCE) PRO {norm} ==="]
+    if metrics and not metrics.get("is_private"):
+        ern_warn = (
+            " ⚠️ POZOR: EARNINGS DO 14 DNÍ — VÝRAZNĚ ZDŮRAZNI!"
+            if isinstance(metrics.get("days_to_earnings"), int) and 0 <= metrics["days_to_earnings"] <= 14
+            else ""
+        )
+        hard_lines.extend(
+            [
+                f"- Další Earnings: {metrics.get('earnings_display', '—')}{ern_warn}",
+                f"- Pokles od 52T High: {fmt_pct_cs(metrics.get('pct_from_52w_high'), signed=True)}",
+                f"- Forward P/E: {fmt_pe_cs(metrics.get('forward_pe'))} | Trailing P/E: {fmt_pe_cs(metrics.get('trailing_pe'))}",
+                f"- Růst tržeb YoY: {fmt_pct_cs(metrics.get('revenue_growth_yoy'), signed=True)}",
+                f"- Hrubá marže: {fmt_pct_cs(metrics.get('gross_margin'))} | Provozní marže: {fmt_pct_cs(metrics.get('operating_margin'))}",
+                f"- Free Cash Flow: {fmt_usd_billions_cs(metrics.get('free_cash_flow'))}",
+                f"- Hotovost vs. Dluh: {fmt_cash_vs_debt_cs(metrics.get('total_cash'), metrics.get('total_debt'))}",
+            ]
+        )
+    else:
+        hard_lines.append("- Neveřejná firma bez veřejných burzovních výkazů na Yahoo Finance (pracuj čistě z RSS zpráv).")
+
+    if pead and pead.get("rows"):
+        hard_lines.append(
+            f"\n=== HISTORIE POSLEDNÍCH {len(pead['rows'])} EARNINGS (PEAD — PRŮMĚRNÝ SKOK DEN +1: {pead.get('avg_abs_day1_display', '—')}) ==="
+        )
+        for r in pead["rows"]:
+            hard_lines.append(
+                f"- {r['date_display']} ({r['session']}): EPS {r['eps_display']} | "
+                f"Den +1: {r['day1_display']} | Další týden (+5 dnů): {r['week_after_display']} | {r['behavior']}"
+            )
+
+    rss_lines: list[str] = [f"\n=== ŽIVÉ RSS ZPRÁVY PRO {norm} ({company_name}) ==="]
     grouped = rss_bundle.get("grouped") or {}
     for section_label, items in grouped.items():
         rss_lines.append(f"\n[{section_label}]")
@@ -616,31 +1467,92 @@ def build_detailed_fundamental_prompt(ticker: str, rss_bundle: dict[str, Any]) -
                 rss_lines.append(f"- [{it['date_str']} | {it['source']}] {it['title']}{extra}")
         else:
             rss_lines.append("- Žádné nové RSS zprávy v této kategorii.")
-    rss_context = "\n".join(rss_lines)
 
     return (
         f"Dnešní datum: {today}.\n"
         f"Vypracuj věcný, hloubkový fundamentální rozbor společnosti: {identity}.\n"
-        "Primárně zapracuj níže uvedené živé RSS zprávy a doplň je o známá fundamentální fakta "
-        "(pokud konkrétní aktuální číslo v RSS chybí a nejsi si jistý aktuálností, jasně to označ).\n\n"
-        f"{rss_context}\n\n"
+        "Vycházej přesně z přiložených tvrdých dat (yfinance), historie reakcí na earnings (PEAD) a živých RSS zpráv.\n\n"
+        + "\n".join(hard_lines)
+        + "\n"
+        + "\n".join(rss_lines)
+        + "\n\n"
         "POŽADOVANÁ STRUKTURA VÝSTUPU (ČESKY, STRUČNĚ, KONKRÉTNĚ, BEZ OMÁČKY):\n\n"
         f"## {norm} — {company_name}\n\n"
         "### a) Nejnovější zprávy a katalyzátory\n"
         "- 3–5 konkrétních bodů z přiložených aktuálních zpráv (produkty, zakázky, partnerství, regulace, kapacity).\n\n"
-        "### b) Nejbližší termín výsledků (earnings) a očekávání\n"
-        "- Nejbližší známý / očekávaný termín čtvrtletních výsledků (pokud není v RSS potvrzen, uveď to).\n"
-        "- Očekávání trhu pro tržby/EPS, hlavní sledovaný ukazatel a shrnutí posledního reportu či guidance.\n\n"
+        "### b) Nejbližší termín výsledků (earnings), očekávání a historický kontext PEAD\n"
+        "- Přesné datum nejbližších výsledků z tvrdých dat výše (pokud do 14 dní, výrazně na něj upozorni).\n"
+        "- Co trh nejvíce sleduje a stručná interpretace historické reakce po earnings (typický skok v Den +1 a zda spíše driftuje nebo vrací gap — čistě statisticky, bez TA).\n\n"
         "### c) Klíčové fundamentální metriky\n"
-        "- Růst tržeb (poslední známý YoY trend a výhled).\n"
-        "- Marže (hrubá, provozní, čistá / EBITDA — trend).\n"
-        "- Cash flow (provozní CF, Free Cash Flow, hotovost vs. dluh, CapEx).\n"
-        "- Valuace (Forward P/E, P/E, EV/EBITDA, P/S nebo poslední známá valuace u nových IPO/privátních kol).\n\n"
+        "- Růst tržeb, marže (hrubá/provozní), Free Cash Flow, rozvaha (hotovost vs. dluh) a valuace (Fwd P/E, Trailing P/E) — přesně podle přiložených tvrdých dat.\n\n"
         "### d) Hlavní fundamentální rizika / red flags\n"
         "- 3–5 konkrétních fundamentálních rizik (konkurence, koncentrace zákazníků, regulace, "
         f"maržový tlak, zadlužení, exekuce).{extra_risk_rule}\n\n"
         "PŘIPOMÍNKA: ZÁKAZ technické analýzy a ZÁKAZ rad kup/prodej."
     )
+
+
+# ==============================================================================
+# NORMALIZACE TICKERŮ A OBOHACENÍ RADARU O TVRDÉ ŠTÍTKY (PRO TELEGRAM)
+# ==============================================================================
+def enrich_radar_text_with_metrics(
+    md_text: str,
+    metrics_map: dict[str, dict[str, Any]],
+) -> str:
+    """Zajistí u každé firmy přesný ticker (např. VRT (Vertiv)) a doplní faktický štítek [Fwd P/E ...]."""
+    out_lines: list[str] = []
+    # Mapování pro rozpoznání firmy na řádku watchlistu (ticker nebo název)
+    lookup_specs = [
+        (ticker, name, format_telegram_metrics_tag(metrics_map.get(ticker)))
+        for ticker, name, _ in WATCHLIST
+    ]
+
+    aliases: dict[str, tuple[str, ...]] = {
+        "SPCX": ("spacex", "xai"),
+        "UNH": ("unitedhealth",),
+        "MU": ("micron",),
+        "META": ("meta",),
+        "GOOG": ("alphabet", "google"),
+        "TSM": ("tsmc", "taiwan semiconductor"),
+    }
+
+    for raw_line in (md_text or "").splitlines():
+        line = raw_line
+        stripped = line.strip()
+        # Hledáme řádky se semaforem (🟢 / 🟡 / 🔴)
+        m_sem = re.match(r"^(?:[-*•]\s*)?([🟢🟡🔴])\s+(.*)$", stripped)
+        if m_sem:
+            sem, rest = m_sem.group(1), m_sem.group(2).strip()
+            # Rozděl na hlavičku firmy a popis oddělený pomlčkou (—, –, - nebo :)
+            m_parts = re.match(r"^(.+?)\s*(?:—|–|\s-\s|:)\s*(.*)$", rest)
+            head = m_parts.group(1).strip() if m_parts else rest
+            desc = m_parts.group(2).strip() if m_parts else ""
+            head_clean = re.sub(r"[*_`]", "", head).strip()
+            head_low = head_clean.lower()
+
+            matched = None
+            for ticker, name, tag in lookup_specs:
+                ticker_hit = bool(re.match(rf"^{re.escape(ticker)}\b", head_clean, flags=re.IGNORECASE))
+                name_hit = name.lower() in head_low
+                alias_hit = any(a in head_low for a in aliases.get(ticker, ()))
+                if ticker_hit or name_hit or alias_hit:
+                    matched = (ticker, name, tag)
+                    break
+
+            if matched:
+                ticker, name, tag = matched
+                tag_part = f" {tag}" if tag else ""
+                canonical = f"**{ticker} ({name})**"
+                if desc:
+                    # Odstraň případný duplicitní štítek v hranatých závorkách na začátku popisu
+                    desc_clean = re.sub(r"^\[[^\]]{4,80}\]\s*(?:—|–|-)?\s*", "", desc).strip()
+                    line = f"{sem} {canonical}{tag_part} — {desc_clean}"
+                else:
+                    line = f"{sem} {canonical}{tag_part}"
+
+        out_lines.append(line)
+
+    return "\n".join(out_lines)
 
 
 # ==============================================================================
@@ -731,9 +1643,7 @@ def call_gemini_flash(
 
     last_error = "Neznámá chyba Gemini API."
     for model in model_list:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
         except requests.RequestException as exc:
@@ -772,10 +1682,16 @@ def call_gemini_flash(
     raise RuntimeError(f"Volání Gemini API selhalo: {last_error}")
 
 
-def run_quick_radar(api_key: str, timeout: int = 110) -> dict[str, Any]:
-    """Stáhne živé RSS zprávy pro makro + 19 firem a spustí Rychlý radar přes Gemini 3.5 Flash-Lite."""
+def run_quick_radar(
+    api_key: str,
+    *,
+    metrics_map: dict[str, dict[str, Any]] | None = None,
+    timeout: int = 110,
+) -> dict[str, Any]:
+    """Stáhne tvrdá data (yfinance) + živé RSS pro makro a 19 firem a spustí Rychlý radar."""
+    hard_metrics = metrics_map if metrics_map is not None else fetch_watchlist_hard_metrics()
     rss_bundle = fetch_quick_radar_rss(days=14)
-    prompt = build_quick_radar_prompt(rss_bundle)
+    prompt = build_quick_radar_prompt(rss_bundle, hard_metrics)
     res = call_gemini_flash(
         api_key=api_key,
         user_prompt=prompt,
@@ -786,13 +1702,23 @@ def run_quick_radar(api_key: str, timeout: int = 110) -> dict[str, Any]:
     res["sources"] = rss_bundle["sources"]
     res["rss_count"] = rss_bundle["total_articles"]
     res["grounded"] = rss_bundle["total_articles"] > 0
+    res["metrics_map"] = hard_metrics
     return res
 
 
-def run_detailed_fundamental(api_key: str, ticker: str, timeout: int = 100) -> dict[str, Any]:
-    """Stáhne živé RSS zprávy pro 1 akcii a spustí Detailní fundamentální rozbor."""
+def run_detailed_fundamental(
+    api_key: str,
+    ticker: str,
+    *,
+    metrics: dict[str, Any] | None = None,
+    pead: dict[str, Any] | None = None,
+    timeout: int = 100,
+) -> dict[str, Any]:
+    """Stáhne tvrdá data + historii 6 Earnings (PEAD) + živé RSS pro 1 akcii a spustí rozbor."""
+    hard_metrics = metrics if metrics is not None else fetch_ticker_hard_metrics(ticker)
+    pead_data = pead if pead is not None else fetch_earnings_pead_history(ticker)
     rss_bundle = fetch_detailed_ticker_rss(ticker)
-    prompt = build_detailed_fundamental_prompt(ticker, rss_bundle)
+    prompt = build_detailed_fundamental_prompt(ticker, rss_bundle, hard_metrics, pead_data)
     res = call_gemini_flash(
         api_key=api_key,
         user_prompt=prompt,
@@ -803,17 +1729,17 @@ def run_detailed_fundamental(api_key: str, ticker: str, timeout: int = 100) -> d
     res["sources"] = rss_bundle["sources"]
     res["rss_count"] = rss_bundle["total_articles"]
     res["grounded"] = rss_bundle["total_articles"] > 0
+    res["metrics"] = hard_metrics
+    res["pead"] = pead_data
     return res
 
 
 # ==============================================================================
-# BEZPEČNÉ FORMÁTOVÁNÍ PRO TELEGRAM (HTML + DĚLENÍ POD 3900 ZNAKŮ)
+# BEZPEČNÉ FORMÁTOVÁNÍ PRO TELEGRAM (HTML + DĚLENÍ VŽDY PO CELÝCH ŘÁDCÍCH)
 # ==============================================================================
 def _format_inline_md_to_html(escaped_line: str) -> str:
     """Převede bezpečné jednořádkové Markdown značky v již escapovaném textu na Telegram HTML."""
-    # Inline code `...`
     line = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escaped_line)
-    # Tučné **...** (bez křížení s <code>)
     line = re.sub(r"\*\*([^*\n`<>]+?)\*\*", r"<b>\1</b>", line)
     return line
 
@@ -827,11 +1753,9 @@ def markdown_to_telegram_html(md_text: str) -> str:
             out_lines.append("")
             continue
 
-        # Odstranění vodorovných čar ---
         if re.fullmatch(r"[-_*]{3,}", stripped):
             continue
 
-        # Nadpisy #, ##, ###
         m_head = re.match(r"^#{1,6}\s+(.*)$", stripped)
         if m_head:
             heading = html_escape(m_head.group(1).strip(), quote=False)
@@ -839,7 +1763,6 @@ def markdown_to_telegram_html(md_text: str) -> str:
             out_lines.append(f"<b>{heading}</b>")
             continue
 
-        # Odrážky - nebo * na začátku řádku
         m_bullet = re.match(r"^[-*]\s+(.*)$", stripped)
         if m_bullet:
             body = html_escape(m_bullet.group(1).strip(), quote=False)
@@ -849,13 +1772,11 @@ def markdown_to_telegram_html(md_text: str) -> str:
         escaped = html_escape(stripped, quote=False)
         out_lines.append(_format_inline_md_to_html(escaped))
 
-    # Sloučit vícenásobné prázdné řádky max na jeden
-    compact = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
-    return compact
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
 
 
 def split_telegram_messages(html_text: str, max_len: int = 3900) -> list[str]:
-    """Rozdělí Telegram HTML zprávu bezpečně po řádcích tak, aby žádná část nepřesáhla max_len."""
+    """Rozdělí Telegram HTML zprávu VŽDY po celých řádcích ('\\n'), nikdy uprostřed slova ani HTML tagu."""
     text = (html_text or "").strip()
     if not text:
         return []
@@ -867,14 +1788,14 @@ def split_telegram_messages(html_text: str, max_len: int = 3900) -> list[str]:
     current_len = 0
 
     for line in text.splitlines():
-        # Pojistka pro extrémně dlouhý jediný řádek bez zlomu
+        # Pokud samotný řádek přesahuje max_len (vzácný extrém), rozděl jen po celých slovech
         if len(line) > max_len:
             if current_lines:
                 chunks.append("\n".join(current_lines).strip())
                 current_lines = []
                 current_len = 0
             plain_line = re.sub(r"</?(?:b|i|u|s|code|pre)>", "", line)
-            words = plain_line.split(" ")
+            words = plain_line.split()
             buf = ""
             for w in words:
                 candidate = f"{buf} {w}".strip() if buf else w
@@ -883,9 +1804,6 @@ def split_telegram_messages(html_text: str, max_len: int = 3900) -> list[str]:
                 else:
                     if buf:
                         chunks.append(buf)
-                    while len(w) > max_len:
-                        chunks.append(w[:max_len])
-                        w = w[max_len:]
                     buf = w
             if buf:
                 chunks.append(buf)

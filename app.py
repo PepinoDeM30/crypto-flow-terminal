@@ -6,12 +6,23 @@ from html import escape as html_escape
 import os
 import re
 from urllib.parse import urlencode
+import pandas as pd
 import requests
 import streamlit as st
 
 from fundamental_agent import (
     WATCHLIST,
     build_selectable_tickers,
+    build_watchlist_metrics_rows,
+    fetch_earnings_pead_history,
+    fetch_ticker_hard_metrics,
+    fetch_watchlist_hard_metrics,
+    fmt_cash_vs_debt_cs,
+    fmt_pct_cs,
+    fmt_pe_cs,
+    fmt_usd_billions_cs,
+    get_upcoming_earnings_summary,
+    is_private_ticker,
     run_detailed_fundamental,
     run_quick_radar,
 )
@@ -514,6 +525,77 @@ render_html(
         margin-bottom: 0.55rem;
         line-height: 1.4;
     }
+    .ai-subhead {
+        font-size: 0.72rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #94a3b8;
+        margin: 0.75rem 0 0.4rem 0;
+    }
+    .ern-alert-box {
+        background: linear-gradient(180deg, rgba(239, 68, 68, 0.12) 0%, rgba(15, 20, 31, 0.96) 100%);
+        border: 1px solid rgba(239, 68, 68, 0.36);
+        border-radius: 14px;
+        padding: 0.72rem 0.88rem;
+        margin: 0.55rem 0 0.65rem 0;
+    }
+    .ern-alert-title {
+        font-size: 0.76rem;
+        font-weight: 800;
+        color: #fca5a5;
+        letter-spacing: 0.03em;
+        margin-bottom: 0.4rem;
+    }
+    .ern-calm-box {
+        background: #111723;
+        border: 1px solid #1f293b;
+        border-radius: 14px;
+        padding: 0.65rem 0.85rem;
+        margin: 0.55rem 0 0.65rem 0;
+    }
+    .ern-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+    }
+    .ern-chip {
+        display: inline-block;
+        background: rgba(239, 68, 68, 0.16);
+        color: #fecaca;
+        border: 1px solid rgba(239, 68, 68, 0.34);
+        border-radius: 999px;
+        padding: 0.18rem 0.58rem;
+        font-size: 0.74rem;
+        font-weight: 700;
+    }
+    .ern-chip-neu {
+        display: inline-block;
+        background: rgba(148, 163, 184, 0.12);
+        color: #cbd5e1;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 999px;
+        padding: 0.18rem 0.58rem;
+        font-size: 0.74rem;
+        font-weight: 600;
+    }
+    .pead-banner {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.5rem;
+        background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
+        border: 1px solid rgba(251, 191, 36, 0.30);
+        border-radius: 14px;
+        padding: 0.68rem 0.88rem;
+        margin: 0.45rem 0 0.55rem 0;
+    }
+    .pead-jump-val {
+        font-size: 1.12rem;
+        font-weight: 800;
+        color: #fbbf24;
+        letter-spacing: -0.02em;
+    }
     </style>
     """
 )
@@ -562,6 +644,166 @@ def get_gemini_api_key() -> str:
 def escape_st_markdown(text: str) -> str:
     """Escapuje znak $ tak, aby Streamlit nevykresloval dolarové částky jako LaTeX matematiku."""
     return re.sub(r"(?<!\\)\$", r"\\$", text or "")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_watchlist_hard_metrics() -> dict:
+    """Kešované stažení tvrdých metrik pro 19 firem (spouští se až po kliknutí na tlačítko)."""
+    return fetch_watchlist_hard_metrics(cache_ttl=0)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_ticker_hard_metrics(ticker: str) -> dict:
+    """Kešované stažení tvrdých metrik pro 1 akcii."""
+    return fetch_ticker_hard_metrics(ticker, cache_ttl=0)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_ticker_pead(ticker: str) -> dict:
+    """Kešované stažení historie posledních 6 Earnings + reakcí ceny (PEAD)."""
+    return fetch_earnings_pead_history(ticker, limit=6, cache_ttl=0)
+
+
+def render_upcoming_earnings_banner(metrics_map: dict) -> None:
+    """Zvýrazní firmy s Earnings do 14 dní (nebo zobrazí 3 nejbližší termíny)."""
+    soon, upcoming = get_upcoming_earnings_summary(metrics_map, within_days=14)
+    if soon:
+        chips = "".join(
+            f'<span class="ern-chip">🔴 {html_escape(m["ticker"])} ({html_escape(m["name"])}) — {html_escape(m["earnings_display"])}</span>'
+            for m in soon
+        )
+        render_html(
+            f"""
+            <div class="ern-alert-box">
+                <div class="ern-alert-title">📅 EARNINGS DO 14 DNÍ ({len(soon)})</div>
+                <div class="ern-chips">{chips}</div>
+            </div>
+            """
+        )
+    elif upcoming:
+        top3 = upcoming[:3]
+        chips = "".join(
+            f'<span class="ern-chip-neu">{html_escape(m["ticker"])} — {html_escape(m["earnings_display"])}</span>'
+            for m in top3
+        )
+        render_html(
+            f"""
+            <div class="ern-calm-box">
+                <div class="kpi-lbl" style="margin-bottom:0.35rem;">📅 Žádné Earnings do 14 dní • Nejbližší termíny</div>
+                <div class="ern-chips">{chips}</div>
+            </div>
+            """
+        )
+
+
+def render_watchlist_metrics_table(metrics_map: dict) -> None:
+    """Zobrazí srovnávací tabulku tvrdých metrik všech 19 firem."""
+    rows = build_watchlist_metrics_rows(metrics_map)
+    if not rows:
+        return
+    render_html('<div class="ai-subhead">Tvrdá fundamentální data (19 firem)</div>')
+    df = pd.DataFrame(rows)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def render_detail_hard_metrics_and_pead(ticker: str, metrics: dict | None, pead: dict | None) -> None:
+    """Vykreslí přehled tvrdých metrik + tabulku posledních 6 Earnings (PEAD) pro 1 akcii."""
+    if is_private_ticker(ticker) or (metrics and metrics.get("is_private")):
+        render_html(
+            """
+            <div class="empty-box" style="margin-top:0.55rem;">
+                <b>Neveřejná firma bez burzovních výkazů</b><br/>
+                Pro tento titul nejsou na Yahoo Finance veřejné finanční výkazy ani burzovní historie reakcí na earnings (PEAD).
+                Níže je aktuální živý RSS fundamentální rozbor včetně sledování IPO, valuace, lockup expirací a ředění.
+            </div>
+            """
+        )
+        return
+
+    if metrics:
+        days_ern = metrics.get("days_to_earnings")
+        ern_is_soon = isinstance(days_ern, int) and 0 <= days_ern <= 14
+        ern_cls = "neg" if ern_is_soon else ""
+        ern_disp = ("🔴 " if ern_is_soon else "") + str(metrics.get("earnings_display", "—"))
+
+        from_high = metrics.get("pct_from_52w_high")
+        high_cls = "neg" if (from_high is not None and from_high <= -15) else ("pos" if (from_high is not None and from_high >= -3) else "neu")
+
+        rev_yoy = metrics.get("revenue_growth_yoy")
+        rev_cls = "pos" if (rev_yoy is not None and rev_yoy > 0) else ("neg" if (rev_yoy is not None and rev_yoy < 0) else "neu")
+
+        fcf_val = metrics.get("free_cash_flow")
+        fcf_cls = "pos" if (fcf_val is not None and fcf_val > 0) else ("neg" if (fcf_val is not None and fcf_val < 0) else "neu")
+
+        render_html('<div class="ai-subhead">Tvrdé fundamentální metriky (yfinance)</div>')
+        render_html(
+            f"""
+            <div class="grid-2">
+                <div class="kpi">
+                    <div class="kpi-lbl">Další Earnings</div>
+                    <div class="kpi-val {ern_cls}" style="font-size:1.0rem;">{html_escape(ern_disp)}</div>
+                    <div class="kpi-sub muted">{"Pozor: do 14 dní" if ern_is_soon else "Kalendář výsledků"}</div>
+                </div>
+                <div class="kpi">
+                    <div class="kpi-lbl">Od 52T High</div>
+                    <div class="kpi-val {high_cls}" style="font-size:1.05rem;">{html_escape(fmt_pct_cs(from_high, signed=True))}</div>
+                    <div class="kpi-sub muted">52T vzdálenost od maxima</div>
+                </div>
+                <div class="kpi">
+                    <div class="kpi-lbl">Valuace (P/E)</div>
+                    <div class="kpi-val" style="font-size:1.05rem;">Fwd {html_escape(fmt_pe_cs(metrics.get("forward_pe")))}</div>
+                    <div class="kpi-sub muted">Trailing P/E: {html_escape(fmt_pe_cs(metrics.get("trailing_pe")))}</div>
+                </div>
+                <div class="kpi">
+                    <div class="kpi-lbl">Růst tržeb YoY</div>
+                    <div class="kpi-val {rev_cls}" style="font-size:1.05rem;">{html_escape(fmt_pct_cs(rev_yoy, signed=True))}</div>
+                    <div class="kpi-sub muted">Meziroční tempo</div>
+                </div>
+                <div class="kpi">
+                    <div class="kpi-lbl">Marže (Hrubá / Prov.)</div>
+                    <div class="kpi-val" style="font-size:1.0rem;">{html_escape(fmt_pct_cs(metrics.get("gross_margin")))} / {html_escape(fmt_pct_cs(metrics.get("operating_margin")))}</div>
+                    <div class="kpi-sub muted">Hrubá / Provozní marže</div>
+                </div>
+                <div class="kpi">
+                    <div class="kpi-lbl">Free Cash Flow</div>
+                    <div class="kpi-val {fcf_cls}" style="font-size:1.05rem;">{html_escape(fmt_usd_billions_cs(fcf_val))}</div>
+                    <div class="kpi-sub muted">Hotovost / Dluh: {html_escape(fmt_cash_vs_debt_cs(metrics.get("total_cash"), metrics.get("total_debt")))}</div>
+                </div>
+            </div>
+            """
+        )
+
+    # Historie posledních 6 Earnings vs. reálný pohyb ceny (PEAD)
+    render_html('<div class="ai-subhead">Historie posledních 6 Earnings vs. pohyb ceny (PEAD)</div>')
+    if pead and pead.get("rows"):
+        avg_disp = html_escape(str(pead.get("avg_abs_day1_display", "—")))
+        render_html(
+            f"""
+            <div class="pead-banner">
+                <div>
+                    <div class="kpi-lbl" style="margin:0;">Průměrný skok v Den +1</div>
+                    <div class="muted" style="font-size:0.73rem;">Typické riziko gapu po výsledcích ({len(pead['rows'])} reportů)</div>
+                </div>
+                <div class="pead-jump-val">{avg_disp}</div>
+            </div>
+            """
+        )
+        pead_df = pd.DataFrame(
+            [
+                {
+                    "Datum": r["date_display"],
+                    "EPS Beat/Miss": r["eps_display"],
+                    "Reakce Den +1": r["day1_display"],
+                    "Další týden (+5 dnů)": r["week_after_display"],
+                    "Chování": r["behavior"],
+                }
+                for r in pead["rows"]
+            ]
+        )
+        st.dataframe(pead_df, use_container_width=True, hide_index=True)
+    else:
+        note = (pead or {}).get("note") or "Historie proběhlých earnings nebyla pro tento ticker nalezena."
+        render_html(f'<div class="empty-box">{html_escape(note)}</div>')
 
 
 def render_ai_result(result: dict) -> None:
@@ -1280,10 +1522,10 @@ else:
     )
 
 # ==============================================================================
-# 5.5 FUNDAMENTÁLNÍ ANALÝZA (AI AGENT — GEMINI 3.5 FLASH-LITE + ŽIVÉ RSS)
+# 5.5 FUNDAMENTÁLNÍ ANALÝZA (YFINANCE TVRDÁ DATA + PEAD + ŽIVÉ RSS + GEMINI)
 # ==============================================================================
 gemini_api_key = get_gemini_api_key()
-ai_meta = f"{len(WATCHLIST)} firem • LIVE RSS" if gemini_api_key else "Čeká na klíč"
+ai_meta = f"{len(WATCHLIST)} firem • YF + RSS" if gemini_api_key else "Čeká na klíč"
 
 render_html(
     f"""
@@ -1313,9 +1555,8 @@ else:
         render_html(
             """
             <div class="ai-hint">
-                Makro shrnutí (3 body) + semafor (🟢 klid / 🟡 sledovat / 🔴 red flag či blížící se earnings)
-                a nejzásadnější fundamentální zprávy posledních 7–14 dní pro všech 19 firem.
-                Bez technické analýzy a bez rad kup/prodej.
+                Kalendář Earnings (upozornění do 14 dní), srovnávací tabulka tvrdých metrik (yfinance)
+                a živý RSS radar se semafory pro všech 19 firem. Bez technické analýzy a bez rad kup/prodej.
             </div>
             """
         )
@@ -1324,9 +1565,14 @@ else:
             key="btn_run_quick_radar",
             use_container_width=True,
         ):
-            with st.spinner("Načítám živé zprávy a sestavuji rychlý radar pro 19 firem…"):
+            with st.spinner("Načítám tvrdá data (yfinance), živé RSS zprávy a sestavuji radar pro 19 firem…"):
                 try:
-                    st.session_state["ai_quick_radar"] = run_quick_radar(gemini_api_key)
+                    hard_metrics = cached_watchlist_hard_metrics()
+                    st.session_state["ai_watchlist_metrics"] = hard_metrics
+                    st.session_state["ai_quick_radar"] = run_quick_radar(
+                        gemini_api_key,
+                        metrics_map=hard_metrics,
+                    )
                     st.session_state.pop("ai_quick_radar_err", None)
                 except Exception as exc:
                     st.session_state["ai_quick_radar_err"] = sanitize_err(str(exc))
@@ -1334,14 +1580,24 @@ else:
         if st.session_state.get("ai_quick_radar_err"):
             st.error(st.session_state["ai_quick_radar_err"])
 
-        if st.session_state.get("ai_quick_radar"):
-            render_ai_result(st.session_state["ai_quick_radar"])
+        saved_radar = st.session_state.get("ai_quick_radar")
+        saved_metrics_map = (
+            (saved_radar or {}).get("metrics_map")
+            or st.session_state.get("ai_watchlist_metrics")
+        )
+        if saved_metrics_map:
+            render_upcoming_earnings_banner(saved_metrics_map)
+            render_watchlist_metrics_table(saved_metrics_map)
+
+        if saved_radar:
+            render_html('<div class="ai-subhead">Živý RSS radar se semafory (Gemini)</div>')
+            render_ai_result(saved_radar)
         elif not st.session_state.get("ai_quick_radar_err"):
             render_html(
                 """
                 <div class="empty-box">
-                    Radar se nespouští automaticky při načtení stránky.<br/>
-                    Klikni na tlačítko výše pro aktuální přehled všech 19 firem.
+                    Data z yfinance ani AI radar se nespouští při otevření stránky.<br/>
+                    Klikni na tlačítko výše pro tvrdé metriky, kalendář earnings a přehled všech 19 firem.
                 </div>
                 """
             )
@@ -1350,8 +1606,8 @@ else:
         render_html(
             """
             <div class="ai-hint">
-                Hloubkový rozbor jedné akcie: (a) katalyzátory a zprávy, (b) nejbližší earnings a očekávání,
-                (c) klíčové fundamentální metriky, (d) rizika / red flags (u SPCX a ANT včetně lockup expirací a ředění).
+                Tvrdé metriky (yfinance), historie posledních 6 Earnings vs. reálná reakce ceny (PEAD + průměrný skok v Den +1)
+                a hloubkový RSS rozbor jedné vybrané akcie (u SPCX a ANT včetně lockup expirací a ředění).
             </div>
             """
         )
@@ -1373,9 +1629,16 @@ else:
             key="btn_run_detail_fund",
             use_container_width=True,
         ):
-            with st.spinner(f"Vyhledávám živá fundamentální data pro {selected_ticker}…"):
+            with st.spinner(f"Načítám tvrdá data, historii 6 Earnings (PEAD) a živé zprávy pro {selected_ticker}…"):
                 try:
-                    detail_res = run_detailed_fundamental(gemini_api_key, selected_ticker)
+                    t_metrics = cached_ticker_hard_metrics(selected_ticker)
+                    t_pead = cached_ticker_pead(selected_ticker)
+                    detail_res = run_detailed_fundamental(
+                        gemini_api_key,
+                        selected_ticker,
+                        metrics=t_metrics,
+                        pead=t_pead,
+                    )
                     cache_map = st.session_state.setdefault("ai_detail_results", {})
                     cache_map[selected_ticker] = detail_res
                     err_map = st.session_state.setdefault("ai_detail_errors", {})
@@ -1390,13 +1653,19 @@ else:
 
         saved_detail = (st.session_state.get("ai_detail_results") or {}).get(selected_ticker)
         if saved_detail:
+            render_detail_hard_metrics_and_pead(
+                selected_ticker,
+                saved_detail.get("metrics"),
+                saved_detail.get("pead"),
+            )
+            render_html('<div class="ai-subhead">Detailní fundamentální rozbor (Gemini)</div>')
             render_ai_result(saved_detail)
         elif not detail_err:
             render_html(
                 f"""
                 <div class="empty-box">
                     Vybraná akcie: <b>{html_escape(option_labels.get(selected_ticker, selected_ticker))}</b><br/>
-                    Klikni na <b>Spustit detailní rozbor</b> pro živou fundamentální analýzu.
+                    Klikni na <b>Spustit detailní rozbor</b> pro tvrdé metriky, 6× PEAD historii a živou analýzu.
                 </div>
                 """
             )
