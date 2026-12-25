@@ -9,6 +9,13 @@ from urllib.parse import urlencode
 import requests
 import streamlit as st
 
+from fundamental_agent import (
+    WATCHLIST,
+    build_selectable_tickers,
+    run_detailed_fundamental,
+    run_quick_radar,
+)
+
 # ==============================================================================
 # KONFIGURACE APLIKACE (MOBILE-FIRST | PORTFOLIO — BTC + AKCIE)
 # ==============================================================================
@@ -447,6 +454,66 @@ render_html(
         border-color: #38bdf8;
         color: #ffffff;
     }
+
+    /* Sekce Fundamentální analýza (AI) */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 0.35rem;
+        background: #0f141f;
+        border: 1px solid #1f293b;
+        border-radius: 12px;
+        padding: 0.25rem;
+        margin-bottom: 0.65rem;
+    }
+    .stTabs [data-baseweb="tab"] {
+        flex: 1 1 0;
+        justify-content: center;
+        background: transparent;
+        color: #94a3b8;
+        border-radius: 9px;
+        padding: 0.45rem 0.6rem;
+        font-size: 0.82rem;
+        font-weight: 700;
+        border: none;
+    }
+    .stTabs [aria-selected="true"] {
+        background: #1b2436 !important;
+        color: #f8fafc !important;
+        border: 1px solid rgba(56, 189, 248, 0.30) !important;
+    }
+    .stTabs [data-baseweb="tab-highlight"],
+    .stTabs [data-baseweb="tab-border"] {
+        display: none !important;
+    }
+    .ai-meta-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+        background: #111723;
+        border: 1px solid #1f293b;
+        border-radius: 12px;
+        padding: 0.5rem 0.78rem;
+        margin: 0.55rem 0 0.65rem 0;
+        font-size: 0.73rem;
+        color: #94a3b8;
+    }
+    .ai-badge {
+        display: inline-block;
+        background: rgba(56, 189, 248, 0.14);
+        color: #38bdf8;
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        border-radius: 999px;
+        padding: 0.12rem 0.52rem;
+        font-size: 0.70rem;
+        font-weight: 700;
+    }
+    .ai-hint {
+        color: #94a3b8;
+        font-size: 0.77rem;
+        margin-bottom: 0.55rem;
+        line-height: 1.4;
+    }
     </style>
     """
 )
@@ -483,6 +550,53 @@ def get_api_credentials() -> tuple[str, str, str] | None:
 
 def get_trading_pnl_offset_usd() -> float:
     return safe_float(get_secret_str("TRADING_PNL_OFFSET_USD", "0.0"), 0.0)
+
+
+def get_gemini_api_key() -> str:
+    key = get_secret_str("GEMINI_API_KEY")
+    if key:
+        return key
+    return str(os.environ.get("GEMINI_API_KEY", "") or "").strip()
+
+
+def escape_st_markdown(text: str) -> str:
+    """Escapuje znak $ tak, aby Streamlit nevykresloval dolarové částky jako LaTeX matematiku."""
+    return re.sub(r"(?<!\\)\$", r"\\$", text or "")
+
+
+def render_ai_result(result: dict) -> None:
+    """Vykreslí výsledek Fundamentálního AI Agenta včetně metadat a živých RSS zdrojů."""
+    gen_dt = result.get("generated_at")
+    ts_str = gen_dt.astimezone().strftime("%d. %m. %Y %H:%M") if isinstance(gen_dt, datetime) else "—"
+    model_safe = html_escape(str(result.get("model", "gemini-3.5-flash-lite")))
+    sources = result.get("sources") or []
+    rss_count = int(result.get("rss_count") or len(sources))
+    grounded_label = (
+        f"📰 Živé RSS ({rss_count} zpráv)"
+        if rss_count > 0
+        else "📰 Živé RSS"
+    )
+    render_html(
+        f"""
+        <div class="ai-meta-bar">
+            <span><span class="ai-badge">{grounded_label}</span> &nbsp;<code>{model_safe}</code></span>
+            <span>{html_escape(ts_str)}</span>
+        </div>
+        """
+    )
+    with st.container(border=True):
+        st.markdown(escape_st_markdown(result.get("text", "")))
+
+    if sources:
+        with st.expander(f"🔗 Ověřené RSS zdroje ({len(sources)})", expanded=False):
+            lines = []
+            for src in sources[:30]:
+                title = str(src.get("title", "Zdroj")).replace("[", "(").replace("]", ")")
+                uri = str(src.get("uri", "")).strip()
+                if uri:
+                    lines.append(f"- [{title}]({uri})")
+            if lines:
+                st.markdown("\n".join(lines))
 
 
 def sanitize_err(msg: str) -> str:
@@ -1164,6 +1278,128 @@ else:
         </div>
         """
     )
+
+# ==============================================================================
+# 5.5 FUNDAMENTÁLNÍ ANALÝZA (AI AGENT — GEMINI 3.5 FLASH-LITE + ŽIVÉ RSS)
+# ==============================================================================
+gemini_api_key = get_gemini_api_key()
+ai_meta = f"{len(WATCHLIST)} firem • LIVE RSS" if gemini_api_key else "Čeká na klíč"
+
+render_html(
+    f"""
+    <div class="sec-head">
+        <div class="sec-title">Fundamentální analýza</div>
+        <div class="sec-meta">{ai_meta}</div>
+    </div>
+    """
+)
+
+if not gemini_api_key:
+    render_html(
+        """
+        <div class="empty-box">
+            <b>Fundamentální AI Agent čeká na API klíč</b><br/>
+            Pro aktivaci přidej <code>GEMINI_API_KEY</code> do <code>.streamlit/secrets.toml</code>
+            (nebo do Secrets v nastavení aplikace). Aplikace funguje dál bez omezení.
+        </div>
+        """
+    )
+else:
+    tab_radar, tab_detail = st.tabs(
+        [f"📡 Rychlý radar ({len(WATCHLIST)})", "🔎 Detailní fundament"]
+    )
+
+    with tab_radar:
+        render_html(
+            """
+            <div class="ai-hint">
+                Makro shrnutí (3 body) + semafor (🟢 klid / 🟡 sledovat / 🔴 red flag či blížící se earnings)
+                a nejzásadnější fundamentální zprávy posledních 7–14 dní pro všech 19 firem.
+                Bez technické analýzy a bez rad kup/prodej.
+            </div>
+            """
+        )
+        if st.button(
+            f"📡 Spustit rychlý radar ({len(WATCHLIST)} firem)",
+            key="btn_run_quick_radar",
+            use_container_width=True,
+        ):
+            with st.spinner("Načítám živé zprávy a sestavuji rychlý radar pro 19 firem…"):
+                try:
+                    st.session_state["ai_quick_radar"] = run_quick_radar(gemini_api_key)
+                    st.session_state.pop("ai_quick_radar_err", None)
+                except Exception as exc:
+                    st.session_state["ai_quick_radar_err"] = sanitize_err(str(exc))
+
+        if st.session_state.get("ai_quick_radar_err"):
+            st.error(st.session_state["ai_quick_radar_err"])
+
+        if st.session_state.get("ai_quick_radar"):
+            render_ai_result(st.session_state["ai_quick_radar"])
+        elif not st.session_state.get("ai_quick_radar_err"):
+            render_html(
+                """
+                <div class="empty-box">
+                    Radar se nespouští automaticky při načtení stránky.<br/>
+                    Klikni na tlačítko výše pro aktuální přehled všech 19 firem.
+                </div>
+                """
+            )
+
+    with tab_detail:
+        render_html(
+            """
+            <div class="ai-hint">
+                Hloubkový rozbor jedné akcie: (a) katalyzátory a zprávy, (b) nejbližší earnings a očekávání,
+                (c) klíčové fundamentální metriky, (d) rizika / red flags (u SPCX a ANT včetně lockup expirací a ředění).
+            </div>
+            """
+        )
+        held_for_ai = [s["ticker"] for s in live_stocks] if api_connected else []
+        selectable_options = build_selectable_tickers(held_for_ai)
+        option_labels = {t: lbl for t, lbl in selectable_options}
+        option_tickers = [t for t, _ in selectable_options]
+
+        selected_ticker = st.selectbox(
+            "Vyber akcii k detailnímu rozboru",
+            options=option_tickers,
+            format_func=lambda t: option_labels.get(t, t),
+            key="ai_detail_ticker_select",
+            label_visibility="collapsed",
+        )
+
+        if st.button(
+            "🔎 Spustit detailní rozbor",
+            key="btn_run_detail_fund",
+            use_container_width=True,
+        ):
+            with st.spinner(f"Vyhledávám živá fundamentální data pro {selected_ticker}…"):
+                try:
+                    detail_res = run_detailed_fundamental(gemini_api_key, selected_ticker)
+                    cache_map = st.session_state.setdefault("ai_detail_results", {})
+                    cache_map[selected_ticker] = detail_res
+                    err_map = st.session_state.setdefault("ai_detail_errors", {})
+                    err_map.pop(selected_ticker, None)
+                except Exception as exc:
+                    err_map = st.session_state.setdefault("ai_detail_errors", {})
+                    err_map[selected_ticker] = sanitize_err(str(exc))
+
+        detail_err = (st.session_state.get("ai_detail_errors") or {}).get(selected_ticker)
+        if detail_err:
+            st.error(detail_err)
+
+        saved_detail = (st.session_state.get("ai_detail_results") or {}).get(selected_ticker)
+        if saved_detail:
+            render_ai_result(saved_detail)
+        elif not detail_err:
+            render_html(
+                f"""
+                <div class="empty-box">
+                    Vybraná akcie: <b>{html_escape(option_labels.get(selected_ticker, selected_ticker))}</b><br/>
+                    Klikni na <b>Spustit detailní rozbor</b> pro živou fundamentální analýzu.
+                </div>
+                """
+            )
 
 # ==============================================================================
 # 6. TRADING PNL — UZAVŘENÉ POZICE (ODDĚLENĚ OD CELKOVÉHO PORTFOLIA)
