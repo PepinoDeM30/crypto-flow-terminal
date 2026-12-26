@@ -169,21 +169,72 @@ render_html(
         font-size: 0.74rem;
         color: #64748b;
     }
+    .portfolio-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin: 1.2rem 0 0.6rem 0;
+        gap: 0.5rem;
+    }
+    .portfolio-title {
+        font-size: 1.06rem;
+        font-weight: 800;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+        color: #f8fafc;
+        border-left: 3px solid #38bdf8;
+        padding-left: 0.58rem;
+        line-height: 1.15;
+    }
+    .portfolio-meta {
+        font-size: 0.74rem;
+        font-weight: 700;
+        color: #38bdf8;
+        background: rgba(56, 189, 248, 0.11);
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        border-radius: 999px;
+        padding: 0.16rem 0.6rem;
+        white-space: nowrap;
+    }
 
     /* Karty */
     .card {
-        background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
-        border: 1px solid #1f293b;
+        background: linear-gradient(180deg, #131b2c 0%, #0e1422 100%);
+        border: 1px solid #1f2d45;
         border-radius: 16px;
         padding: 0.95rem 0.95rem;
         margin-bottom: 0.7rem;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
     }
+    .btc-market-card {
+        background: linear-gradient(180deg, #131d31 0%, #0e1525 100%);
+        border: 1px solid rgba(56, 189, 248, 0.24);
+        border-radius: 18px;
+        padding: 1.05rem 0.95rem 0.92rem 0.95rem;
+        margin: 0.75rem 0 0.85rem 0;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+        text-align: center;
+    }
+    .btc-market-head {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        gap: 0.42rem;
+    }
+    .btc-market-kicker {
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.11em;
+        text-transform: uppercase;
+        color: #94a3b8;
+    }
     .price-main {
-        font-size: 2.05rem;
+        font-size: 2.15rem;
         font-weight: 800;
         letter-spacing: -0.03em;
-        line-height: 1.08;
+        line-height: 1.06;
         color: #f8fafc;
     }
     .pill-pos {
@@ -232,6 +283,7 @@ render_html(
     }
     .btc-stat-item {
         min-width: 0;
+        text-align: center;
     }
     .btc-stat-lbl {
         font-size: 0.60rem;
@@ -311,10 +363,18 @@ render_html(
         vertical-align: middle;
     }
 
-    /* Kompaktní seznam pozic (připraveno pro 6–10+ akcií) */
+    /* Sjednocené karty pozic v sekci PORTFOLIO (BTC i budoucí akcie ve stejném stylu) */
+    .pos-card {
+        background: linear-gradient(180deg, #131b2c 0%, #0e1422 100%);
+        border: 1px solid #1f2d45;
+        border-radius: 16px;
+        padding: 0.85rem 0.95rem;
+        margin-bottom: 0.58rem;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+    }
     .asset-list {
-        background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
-        border: 1px solid #1f293b;
+        background: linear-gradient(180deg, #131b2c 0%, #0e1422 100%);
+        border: 1px solid #1f2d45;
         border-radius: 16px;
         overflow: hidden;
         margin-bottom: 0.7rem;
@@ -323,18 +383,14 @@ render_html(
         display: flex;
         justify-content: space-between;
         align-items: center;
-        padding: 0.78rem 0.95rem;
-        border-bottom: 1px solid #1a2232;
         gap: 0.6rem;
-    }
-    .asset-row:last-child {
-        border-bottom: none;
     }
     .asset-left {
         display: flex;
-        align-items: center;
-        gap: 0.7rem;
+        align-items: flex-start;
+        gap: 0.72rem;
         min-width: 0;
+        flex: 1 1 auto;
     }
     .asset-icon {
         width: 36px;
@@ -347,6 +403,7 @@ render_html(
         font-size: 0.74rem;
         flex-shrink: 0;
         letter-spacing: -0.02em;
+        margin-top: 0.1rem;
     }
     .ico-btc {
         background: rgba(245, 158, 11, 0.16);
@@ -359,45 +416,58 @@ render_html(
         border: 1px solid rgba(56, 189, 248, 0.26);
     }
     .asset-name {
-        font-size: 0.93rem;
+        font-size: 0.95rem;
         font-weight: 700;
         color: #f8fafc;
-        line-height: 1.2;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        line-height: 1.22;
     }
-    .asset-sub {
+    .asset-sub-line {
         font-size: 0.74rem;
         color: #94a3b8;
-        margin-top: 0.16rem;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        margin-top: 0.18rem;
+        line-height: 1.32;
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+    }
+    .asset-sub-inv {
+        font-size: 0.73rem;
+        color: #cbd5e1;
+        margin-top: 0.12rem;
+        line-height: 1.3;
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
     }
     .asset-right {
         text-align: right;
         flex-shrink: 0;
     }
     .asset-val {
-        font-size: 0.94rem;
+        font-size: 0.96rem;
         font-weight: 700;
         color: #f8fafc;
-        line-height: 1.2;
+        line-height: 1.22;
+        white-space: nowrap;
     }
     .asset-pnl {
         font-size: 0.75rem;
-        margin-top: 0.16rem;
+        margin-top: 0.18rem;
+        white-space: nowrap;
     }
-    .tag-lock {
-        font-size: 0.65rem;
-        font-weight: 700;
-        color: #fbbf24;
-        background: rgba(245, 158, 11, 0.12);
-        border-radius: 6px;
-        padding: 0.08rem 0.35rem;
-        margin-left: 0.35rem;
-        vertical-align: middle;
+    .portfolio-info-card {
+        background: linear-gradient(180deg, #111929 0%, #0d1320 100%);
+        border: 1px solid #1e2c42;
+        border-radius: 14px;
+        padding: 0.68rem 0.9rem;
+        margin-bottom: 0.7rem;
+        color: #94a3b8;
+        font-size: 0.78rem;
+        line-height: 1.42;
+        text-align: left;
+    }
+    .portfolio-info-card b {
+        color: #e2e8f0;
     }
     .tag-demo {
         font-size: 0.64rem;
@@ -468,11 +538,11 @@ render_html(
         color: #ffffff;
     }
 
-    /* Sekce Fundamentální analýza (AI) */
+    /* Sekce Fundamentální analýza (AI) — modrý aktivní akcent bez výchozí červené */
     .stTabs [data-baseweb="tab-list"] {
         gap: 0.35rem;
-        background: #0f141f;
-        border: 1px solid #1f293b;
+        background: #0f1625;
+        border: 1px solid #1f2d45;
         border-radius: 12px;
         padding: 0.25rem;
         margin-bottom: 0.65rem;
@@ -483,19 +553,104 @@ render_html(
         background: transparent;
         color: #94a3b8;
         border-radius: 9px;
-        padding: 0.45rem 0.6rem;
+        padding: 0.46rem 0.6rem;
         font-size: 0.82rem;
         font-weight: 700;
-        border: none;
+        border: 1px solid transparent;
+        transition: all 0.15s ease;
+    }
+    .stTabs [data-baseweb="tab"]:hover {
+        color: #e2e8f0 !important;
+        background: rgba(56, 189, 248, 0.08) !important;
     }
     .stTabs [aria-selected="true"] {
-        background: #1b2436 !important;
+        background: #162238 !important;
         color: #f8fafc !important;
-        border: 1px solid rgba(56, 189, 248, 0.30) !important;
+        border: 1px solid rgba(56, 189, 248, 0.45) !important;
+        border-bottom: 2px solid #38bdf8 !important;
+        box-shadow: 0 2px 10px rgba(56, 189, 248, 0.14) !important;
     }
-    .stTabs [data-baseweb="tab-highlight"],
+    .stTabs [aria-selected="true"] p {
+        color: #f8fafc !important;
+    }
+    .stTabs [data-baseweb="tab-highlight"] {
+        background-color: #38bdf8 !important;
+        height: 2px !important;
+        display: none !important;
+    }
     .stTabs [data-baseweb="tab-border"] {
         display: none !important;
+    }
+
+    /* Tmavomodrý Streamlit Selectbox + dropdown menu (místo výchozí šedé) */
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+    div[data-baseweb="select"] > div {
+        background: linear-gradient(180deg, #141e32 0%, #101829 100%) !important;
+        border: 1px solid rgba(56, 189, 248, 0.42) !important;
+        border-radius: 12px !important;
+        color: #f8fafc !important;
+        min-height: 42px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div > div,
+    div[data-baseweb="select"] > div > div {
+        background: transparent !important;
+    }
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div:hover,
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div:focus-within,
+    div[data-baseweb="select"] > div:hover,
+    div[data-baseweb="select"] > div:focus-within {
+        border-color: #38bdf8 !important;
+        box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.48), 0 4px 16px rgba(56, 189, 248, 0.16) !important;
+    }
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] span,
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] input,
+    div[data-baseweb="select"] span,
+    div[data-baseweb="select"] input {
+        color: #f8fafc !important;
+        font-weight: 600;
+        font-size: 0.88rem;
+    }
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] svg,
+    div[data-baseweb="select"] svg {
+        fill: #38bdf8 !important;
+        color: #38bdf8 !important;
+    }
+    div[data-baseweb="popover"],
+    div[data-baseweb="menu"] {
+        background: #101829 !important;
+        border: 1px solid rgba(56, 189, 248, 0.42) !important;
+        border-radius: 12px !important;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55) !important;
+        overflow: hidden;
+    }
+    div[data-baseweb="popover"] > div,
+    div[data-baseweb="popover"] ul[role="listbox"],
+    ul[role="listbox"] {
+        background: #101829 !important;
+        color: #e2e8f0 !important;
+        padding: 0.25rem !important;
+    }
+    ul[role="listbox"] li[role="option"] {
+        background: transparent !important;
+        color: #e2e8f0 !important;
+        border-radius: 8px !important;
+        margin: 0.1rem 0 !important;
+        font-size: 0.86rem !important;
+        font-weight: 500 !important;
+        transition: background 0.12s ease, color 0.12s ease;
+    }
+    ul[role="listbox"] li[role="option"]:hover,
+    ul[role="listbox"] li[role="option"]:focus {
+        background: rgba(56, 189, 248, 0.18) !important;
+        color: #ffffff !important;
+    }
+    ul[role="listbox"] li[role="option"][aria-selected="true"] {
+        background: rgba(56, 189, 248, 0.26) !important;
+        color: #ffffff !important;
+        font-weight: 700 !important;
+        border-left: 3px solid #38bdf8 !important;
     }
     .ai-meta-bar {
         display: flex;
@@ -1627,16 +1782,8 @@ if st.button("🔄 Obnovit živé ceny", use_container_width=True):
     st.rerun()
 
 # ==============================================================================
-# 2. AKTUÁLNÍ DETAILY K BTC (CENA + %, POD TÍM 5 STATISTIK VEDLE SEBE)
+# 2. BITCOIN • AKTUÁLNÍ TRH (VYCENTROVANÁ KARTA + 5 STATISTIK POD TÍM)
 # ==============================================================================
-render_html(
-    """
-    <div class="sec-head">
-        <div class="sec-title">Bitcoin • Aktuální trh</div>
-    </div>
-    """
-)
-
 oi_str = fmt_compact_btc(flow["oi_btc"], signed=False) if flow["oi_btc"] is not None else "—"
 cvd_str = fmt_compact_btc(flow["perp_cvd_btc"], signed=True) if flow["perp_cvd_btc"] is not None else "—"
 spot_str = fmt_compact_btc(flow["spot_cvd_btc"], signed=True) if flow["spot_cvd_btc"] is not None else "—"
@@ -1646,19 +1793,20 @@ spot_cls = cls_sign(flow["spot_cvd_btc"]) if flow["spot_cvd_btc"] is not None el
 
 render_html(
     f"""
-    <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
-            <div class="price-main">{fmt_usd(btc['price_usd'], 1)}</div>
-            <div class="{pill_sign(btc['chg_24h_pct'])}">{btc['chg_24h_pct']:+.2f}%</div>
+    <div class="btc-market-card">
+        <div class="btc-market-head">
+            <div class="btc-market-kicker">Bitcoin • Aktuální trh</div>
+            <div class="price-main">{_html_safe_text(fmt_usd(btc['price_usd'], 1))}</div>
+            <div class="{pill_sign(btc['chg_24h_pct'])}">{btc['chg_24h_pct']:+.2f}% (24h)</div>
         </div>
         <div class="btc-stats-5">
             <div class="btc-stat-item">
                 <div class="btc-stat-lbl">24H High</div>
-                <div class="btc-stat-val">{fmt_usd(btc['high_24h'], 0)}</div>
+                <div class="btc-stat-val">{_html_safe_text(fmt_usd(btc['high_24h'], 0))}</div>
             </div>
             <div class="btc-stat-item">
                 <div class="btc-stat-lbl">24H Low</div>
-                <div class="btc-stat-val">{fmt_usd(btc['low_24h'], 0)}</div>
+                <div class="btc-stat-val">{_html_safe_text(fmt_usd(btc['low_24h'], 0))}</div>
             </div>
             <div class="btc-stat-item">
                 <div class="btc-stat-lbl">OI</div>
@@ -1678,7 +1826,7 @@ render_html(
 )
 
 # ==============================================================================
-# 3. CELKOVÉ PORTFOLIO (BTC + AKCIE Z OBCHODNÍHO ÚČTU)
+# 3. PORTFOLIO (SJEDNOCENÝ PŘEHLED — BITCOIN + AKCIE Z OBCHODNÍHO ÚČTU)
 # ==============================================================================
 api_connected = False
 api_error: str | None = None
@@ -1712,100 +1860,60 @@ stocks_value_czk = sum(s["value_czk"] for s in stock_positions)
 stocks_invested_czk = sum(s["invested_czk"] for s in stock_positions)
 
 total_value_czk = btc_value_czk + stocks_value_czk
-total_invested_czk = FIXED_BTC_INVESTED_CZK + stocks_invested_czk
-total_pnl_czk = total_value_czk - total_invested_czk
-total_pnl_pct = (total_pnl_czk / total_invested_czk * 100.0) if total_invested_czk > 0 else 0.0
-
 btc_share_pct = (btc_value_czk / total_value_czk * 100.0) if total_value_czk > 0 else 100.0
 stk_share_pct = max(0.0, 100.0 - btc_share_pct)
 
-mode_meta = "LIVE" if api_connected else ("UKÁZKA" if show_demo else "REÁLNÝ STAV")
-render_html(
-    f"""
-    <div class="sec-head">
-        <div class="sec-title">Celkové Portfolio</div>
-        <div class="sec-meta">{mode_meta}</div>
-    </div>
-    """
-)
-
-pnl_cls = cls_sign(total_pnl_czk)
 btc_pnl_cls = cls_sign(btc_pnl_czk)
-assets_count = 1 + len(stock_positions)
-assets_label = plural_cs(assets_count, "aktivum", "aktiva celkem", "aktiv celkem")
-inv_sub = (
-    f"BTC {fmt_czk(FIXED_BTC_INVESTED_CZK)} • Akcie {fmt_czk(stocks_invested_czk)}"
-    if stocks_invested_czk > 0
-    else f"BTC {fmt_czk(FIXED_BTC_INVESTED_CZK)}"
-)
+positions_total = 1 + len(stock_positions)
+pos_count_label = plural_cs(positions_total, "pozice", "pozice", "pozic")
+if api_connected:
+    portfolio_meta = f"{pos_count_label} • LIVE"
+elif show_demo:
+    portfolio_meta = f"{pos_count_label} • UKÁZKA"
+else:
+    portfolio_meta = f"{pos_count_label} • REÁLNÝ STAV"
 
 render_html(
     f"""
-    <div class="grid-2">
-        <div class="kpi">
-            <div class="kpi-lbl">Skutečná bilance</div>
-            <div class="kpi-val">{fmt_czk(total_value_czk)}</div>
-            <div class="kpi-sub muted">{assets_label}</div>
-        </div>
-        <div class="kpi">
-            <div class="kpi-lbl">Celkové PnL</div>
-            <div class="kpi-val {pnl_cls}">{fmt_czk(total_pnl_czk, signed=True)}</div>
-            <div class="kpi-sub {pnl_cls}">{total_pnl_pct:+.2f}%</div>
-        </div>
-        <div class="kpi">
-            <div class="kpi-lbl">Investovaná částka</div>
-            <div class="kpi-val">{fmt_czk(total_invested_czk)}</div>
-            <div class="kpi-sub muted">{inv_sub}</div>
-        </div>
-        <div class="kpi">
-            <div class="kpi-lbl">BTC AVG cena</div>
-            <div class="kpi-val">{fmt_usd(btc_avg_usd, 0)}</div>
-            <div class="kpi-sub {cls_sign(btc_vs_avg_usd)}">vs. trh {fmt_usd(btc_vs_avg_usd, 0, signed=True)}</div>
-        </div>
+    <div class="portfolio-head">
+        <div class="portfolio-title">PORTFOLIO</div>
+        <div class="portfolio-meta">{portfolio_meta}</div>
     </div>
     """
 )
 
-# Alokační pruh (BTC vs. Akcie)
+# Alokační pruh zobraz jen když jsou v portfoliu i akcie (aby neduplikoval 100% BTC)
+if stock_positions:
+    render_html(
+        f"""
+        <div class="card" style="padding:0.72rem 0.95rem;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span class="kpi-lbl" style="margin:0;">Rozložení majetku</span>
+                <span class="muted">{fmt_czk(total_value_czk)}</span>
+            </div>
+            <div class="alloc-bar">
+                <div class="alloc-btc" style="width:{btc_share_pct:.1f}%;"></div>
+                <div class="alloc-stk" style="width:{stk_share_pct:.1f}%;"></div>
+            </div>
+            <div class="alloc-legend">
+                <span><span class="dot" style="background:#fbbf24;"></span>Bitcoin <b>{btc_share_pct:.1f}%</b> ({fmt_czk(btc_value_czk)})</span>
+                <span><span class="dot" style="background:#38bdf8;"></span>Akcie <b>{stk_share_pct:.1f}%</b> ({fmt_czk(stocks_value_czk)})</span>
+            </div>
+        </div>
+        """
+    )
+
+# Karta pozice — Bitcoin (bez štítku PEVNÉ, 2 přehledné neuseknuté řádky)
 render_html(
     f"""
-    <div class="card" style="padding:0.75rem 0.95rem;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span class="kpi-lbl" style="margin:0;">Rozložení majetku</span>
-            <span class="muted">{fmt_czk(total_value_czk)}</span>
-        </div>
-        <div class="alloc-bar">
-            <div class="alloc-btc" style="width:{btc_share_pct:.1f}%;"></div>
-            <div class="alloc-stk" style="width:{stk_share_pct:.1f}%;"></div>
-        </div>
-        <div class="alloc-legend">
-            <span><span class="dot" style="background:#fbbf24;"></span>Bitcoin <b>{btc_share_pct:.1f}%</b> ({fmt_czk(btc_value_czk)})</span>
-            <span><span class="dot" style="background:#38bdf8;"></span>Akcie <b>{stk_share_pct:.1f}%</b> ({fmt_czk(stocks_value_czk)})</span>
-        </div>
-    </div>
-    """
-)
-
-# ==============================================================================
-# 4. POZICE — BTC
-# ==============================================================================
-render_html(
-    """
-    <div class="sec-head">
-        <div class="sec-title">BTC</div>
-    </div>
-    """
-)
-
-render_html(
-    f"""
-    <div class="asset-list">
+    <div class="pos-card">
         <div class="asset-row">
             <div class="asset-left">
                 <div class="asset-icon ico-btc">₿</div>
                 <div style="min-width:0;">
-                    <div class="asset-name">Bitcoin <span class="tag-lock">PEVNÉ</span></div>
-                    <div class="asset-sub">{FIXED_BTC:.4f} BTC • AVG {fmt_usd(btc_avg_usd, 0)} • Inv. {fmt_czk(FIXED_BTC_INVESTED_CZK)}</div>
+                    <div class="asset-name">Bitcoin</div>
+                    <div class="asset-sub-line">{FIXED_BTC:.4f} BTC • AVG {_html_safe_text(fmt_usd(btc_avg_usd, 0))}</div>
+                    <div class="asset-sub-inv">Investováno: {fmt_czk(FIXED_BTC_INVESTED_CZK)}</div>
                 </div>
             </div>
             <div class="asset-right">
@@ -1817,27 +1925,9 @@ render_html(
     """
 )
 
-# ==============================================================================
-# 5. POZICE — AKCIE
-# ==============================================================================
-if api_connected:
-    stk_meta = f"{plural_cs(len(stock_positions), 'pozice', 'pozice', 'pozic')} • LIVE"
-elif show_demo:
-    stk_meta = f"{plural_cs(len(stock_positions), 'pozice', 'pozice', 'pozic')} • UKÁZKA"
-else:
-    stk_meta = "Čeká na API klíče"
-
-render_html(
-    f"""
-    <div class="sec-head">
-        <div class="sec-title">Akcie</div>
-        <div class="sec-meta">{stk_meta}</div>
-    </div>
-    """
-)
-
+# Karty pozic — nakoupené akcie ve zcela stejném formátu karet hned pod BTC
 if stock_positions:
-    rows_html = []
+    cards_html = []
     for s in sorted(stock_positions, key=lambda x: x["value_czk"], reverse=True):
         has_avg = bool(s.get("has_avg", True) and s["avg_usd"] > 0)
         s_cls = cls_sign(s["pnl_czk"]) if has_avg else "neu"
@@ -1846,47 +1936,52 @@ if stock_positions:
         ticker_safe = html_escape(s["ticker"])
         share = (s["value_czk"] / total_value_czk * 100.0) if total_value_czk > 0 else 0.0
         demo_tag = '<span class="tag-demo">DEMO</span>' if show_demo else ""
-        avg_str = fmt_price_usd(s["avg_usd"]) if has_avg else "—"
+        avg_str = _html_safe_text(fmt_price_usd(s["avg_usd"])) if has_avg else "—"
+        mkt_str = _html_safe_text(fmt_price_usd(s["price_usd"]))
+        inv_line = (
+            f"Investováno: {fmt_czk(s['invested_czk'])} • {share:.1f}%"
+            if has_avg
+            else f"Podíl: {share:.1f}%"
+        )
         pnl_str = (
             f"{fmt_czk(s['pnl_czk'], signed=True)} ({s['pnl_pct']:+.1f}%)"
             if has_avg
             else "—"
         )
-        rows_html.append(
+        cards_html.append(
             f"""
-            <div class="asset-row">
-                <div class="asset-left">
-                    <div class="asset-icon ico-stk">{short_badge}</div>
-                    <div style="min-width:0;">
-                        <div class="asset-name">{ticker_safe} {demo_tag}</div>
-                        <div class="asset-sub">{fmt_qty(s['qty'])} ks • AVG {avg_str} • Trh {fmt_price_usd(s['price_usd'])} • {share:.1f}%</div>
+            <div class="pos-card">
+                <div class="asset-row">
+                    <div class="asset-left">
+                        <div class="asset-icon ico-stk">{short_badge}</div>
+                        <div style="min-width:0;">
+                            <div class="asset-name">{ticker_safe} {demo_tag}</div>
+                            <div class="asset-sub-line">{fmt_qty(s['qty'])} ks • AVG {avg_str} • Trh {mkt_str}</div>
+                            <div class="asset-sub-inv">{inv_line}</div>
+                        </div>
                     </div>
-                </div>
-                <div class="asset-right">
-                    <div class="asset-val">{fmt_czk(s['value_czk'])}</div>
-                    <div class="asset-pnl {s_cls}">{pnl_str}</div>
+                    <div class="asset-right">
+                        <div class="asset-val">{fmt_czk(s['value_czk'])}</div>
+                        <div class="asset-pnl {s_cls}">{pnl_str}</div>
+                    </div>
                 </div>
             </div>
             """
         )
-    render_html(f'<div class="asset-list">{"".join(rows_html)}</div>')
+    render_html("".join(cards_html))
 elif api_connected:
     render_html(
         """
-        <div class="empty-box">
-            <b>Obchodní účet připojen — zatím bez akcií</b><br/>
-            Na obchodním účtu momentálně nejsou žádné akcie v hodnotě nad 20 Kč.
-            Jakmile nakoupíš, zobrazí se zde automaticky s počtem kusů, AVG cenou, hodnotou v Kč a PnL.
+        <div class="portfolio-info-card">
+            <b>Obchodní účet připojen</b> — nakoupené akcie se zde automaticky zobrazí hned pod Bitcoinem.
         </div>
         """
     )
 else:
     render_html(
         """
-        <div class="empty-box">
-            <b>Zatím bez napojení na API</b><br/>
-            Po nastavení Read-only API klíčů se všechny nakoupené akcie z obchodního účtu
-            automaticky zobrazí s počtem kusů, AVG cenou, hodnotou v Kč a PnL.
+        <div class="portfolio-info-card">
+            <b>Obchodní účet zatím nepřipojen</b> — po zadání Read-only API klíčů se zde nakoupené akcie automaticky zobrazí.
         </div>
         """
     )
