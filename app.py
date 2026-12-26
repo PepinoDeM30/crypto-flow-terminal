@@ -70,15 +70,27 @@ render_html(
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
+    html, body {
+        color-scheme: dark !important;
+    }
     html, body, [class*="css"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    header[data-testid="stHeader"],
+    div[data-testid="stToolbar"],
+    div[data-testid="stDecoration"],
+    #MainMenu,
+    footer {
+        display: none !important;
+        visibility: hidden !important;
+        height: 0 !important;
     }
     .stApp {
         background: #0a0d14;
         color: #f8fafc;
     }
     .block-container {
-        padding-top: 3.6rem !important;
+        padding-top: 0.75rem !important;
         padding-bottom: 2.5rem !important;
         padding-left: 0.85rem !important;
         padding-right: 0.85rem !important;
