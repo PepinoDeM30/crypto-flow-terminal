@@ -7,6 +7,7 @@ import os
 import re
 from urllib.parse import urlencode
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 
@@ -15,6 +16,7 @@ from fundamental_agent import (
     build_selectable_tickers,
     build_watchlist_metrics_rows,
     fetch_earnings_pead_history,
+    fetch_quarterly_metrics_history,
     fetch_ticker_hard_metrics,
     fetch_watchlist_hard_metrics,
     fmt_cash_vs_debt_cs,
@@ -587,14 +589,95 @@ render_html(
         background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
         border: 1px solid rgba(251, 191, 36, 0.30);
         border-radius: 14px;
-        padding: 0.68rem 0.88rem;
-        margin: 0.45rem 0 0.55rem 0;
+        padding: 0.72rem 0.9rem;
+        margin: 0.45rem 0 0.7rem 0;
     }
     .pead-jump-val {
-        font-size: 1.12rem;
+        font-size: 1.15rem;
         font-weight: 800;
         color: #fbbf24;
         letter-spacing: -0.02em;
+        flex-shrink: 0;
+    }
+
+    /* Kompaktní mobilní tmavé tabulky (100 % šířky bez horizontálního scrollu) */
+    .ftable-wrap {
+        background: linear-gradient(180deg, #131926 0%, #0f141f 100%);
+        border: 1px solid #1f293b;
+        border-radius: 14px;
+        overflow: hidden;
+        margin: 0.25rem 0 0.8rem 0;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+    }
+    .ftable {
+        width: 100%;
+        table-layout: fixed;
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+    }
+    .ftable thead th {
+        background: rgba(15, 23, 42, 0.90);
+        color: #94a3b8;
+        font-size: 0.66rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        padding: 0.54rem 0.4rem;
+        border-bottom: 1px solid #1f293b;
+        text-align: left;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ftable tbody td {
+        padding: 0.52rem 0.4rem;
+        border-bottom: 1px solid #1a2232;
+        font-size: 0.76rem;
+        color: #e2e8f0;
+        vertical-align: middle;
+        line-height: 1.25;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .ftable tbody tr:last-child td {
+        border-bottom: none;
+    }
+    .ftable .num {
+        text-align: right;
+    }
+    .ftable .sub {
+        display: block;
+        font-size: 0.63rem;
+        color: #64748b;
+        font-weight: 500;
+        margin-top: 0.1rem;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    /* Kompaktní legenda nad grafy */
+    .chart-legend {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+        font-size: 0.71rem;
+        color: #94a3b8;
+        margin: 0.25rem 0 0.1rem 0.1rem;
+    }
+    .chart-leg-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.32rem;
+    }
+    .chart-swatch {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 3px;
+        flex-shrink: 0;
     }
     </style>
     """
@@ -664,6 +747,12 @@ def cached_ticker_pead(ticker: str) -> dict:
     return fetch_earnings_pead_history(ticker, limit=6, cache_ttl=0)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_ticker_quarterly(ticker: str) -> dict:
+    """Kešované stažení kvartální historie metrik (Tržby, marže, FCF)."""
+    return fetch_quarterly_metrics_history(ticker, limit=6, cache_ttl=0)
+
+
 def render_upcoming_earnings_banner(metrics_map: dict) -> None:
     """Zvýrazní firmy s Earnings do 14 dní (nebo zobrazí 3 nejbližší termíny)."""
     soon, upcoming = get_upcoming_earnings_summary(metrics_map, within_days=14)
@@ -706,8 +795,291 @@ def render_watchlist_metrics_table(metrics_map: dict) -> None:
     st.dataframe(df, use_container_width=True, hide_index=True)
 
 
-def render_detail_hard_metrics_and_pead(ticker: str, metrics: dict | None, pead: dict | None) -> None:
-    """Vykreslí přehled tvrdých metrik + tabulku posledních 6 Earnings (PEAD) pro 1 akcii."""
+def _html_safe_text(val: object) -> str:
+    """Escapuje HTML znaky i '$' (jako &#36;), aby Streamlit KaTeX nikdy nerozbil HTML tabulky."""
+    return html_escape(str(val)).replace("$", "&#36;")
+
+
+def _cls_optional_num(val: float | None) -> str:
+    if val is None:
+        return "neu"
+    if val > 0.05:
+        return "pos"
+    if val < -0.05:
+        return "neg"
+    return "neu"
+
+
+def _render_pead_chart(pead_rows: list[dict]) -> None:
+    """Tenký tmavý sloupcový graf Den +1 vs. Týden +5d (chronologicky zleva -> vpravo, bez lišty)."""
+    chron = list(reversed(pead_rows))
+    x_labels = [str(r.get("chart_label") or r.get("date_short") or r.get("date_display", "")) for r in chron]
+    d1_vals = [r.get("day1_pct") for r in chron]
+    w5_vals = [r.get("week_after_pct") for r in chron]
+    d1_colors = ["#22c55e" if (v is not None and v >= 0) else "#ef4444" for v in d1_vals]
+
+    render_html(
+        """
+        <div class="chart-legend">
+            <span class="chart-leg-item">
+                <span class="chart-swatch" style="background:linear-gradient(90deg,#22c55e 50%,#ef4444 50%);"></span>
+                Den +1 (+ / −)
+            </span>
+            <span class="chart-leg-item">
+                <span class="chart-swatch" style="background:rgba(56,189,248,0.58); border:1px solid rgba(56,189,248,0.9);"></span>
+                Týden +5d
+            </span>
+        </div>
+        """
+    )
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="Den +1",
+            x=x_labels,
+            y=d1_vals,
+            marker=dict(color=d1_colors, line=dict(width=0)),
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            name="Týden +5d",
+            x=x_labels,
+            y=w5_vals,
+            marker=dict(
+                color="rgba(56, 189, 248, 0.52)",
+                line=dict(color="rgba(56, 189, 248, 0.88)", width=1),
+            ),
+        )
+    )
+    fig.update_layout(
+        barmode="group",
+        bargap=0.28,
+        bargroupgap=0.08,
+        height=190,
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=38, r=8, t=8, b=28),
+        font=dict(family="Inter, -apple-system, sans-serif", size=10, color="#94a3b8"),
+        xaxis=dict(
+            type="category",
+            showgrid=False,
+            tickfont=dict(size=10, color="#94a3b8"),
+            fixedrange=True,
+        ),
+        yaxis=dict(
+            ticksuffix="%",
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.10)",
+            zeroline=True,
+            zerolinecolor="rgba(148, 163, 184, 0.45)",
+            zerolinewidth=1,
+            tickfont=dict(size=10, color="#94a3b8"),
+            fixedrange=True,
+        ),
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"displayModeBar": False, "staticPlot": True},
+    )
+
+
+def _render_pead_html_table(pead_rows: list[dict]) -> None:
+    """Vlastní tmavá 4sloupcová HTML tabulka (Datum | EPS | Den +1 | Týden +5d) bez horizontálního scrollu."""
+    body_rows: list[str] = []
+    for r in pead_rows:
+        date_s = html_escape(str(r.get("date_short") or r.get("date_display", "—")))
+        surp = r.get("surprise_pct")
+        eps_cls = _cls_optional_num(surp)
+        eps_pct = html_escape(str(r.get("eps_pct_display") or "—"))
+        eps_pair = str(r.get("eps_pair_display") or "").strip()
+        eps_sub = f'<span class="sub">{html_escape(eps_pair)}</span>' if eps_pair else ""
+
+        d1_cls = _cls_optional_num(r.get("day1_pct"))
+        d1_s = html_escape(str(r.get("day1_display", "—")))
+
+        w5_cls = _cls_optional_num(r.get("week_after_pct"))
+        w5_s = html_escape(str(r.get("week_after_display", "—")))
+
+        body_rows.append(
+            f"""
+            <tr>
+                <td>{date_s}</td>
+                <td><span class="{eps_cls}">{eps_pct}</span>{eps_sub}</td>
+                <td class="num {d1_cls}">{d1_s}</td>
+                <td class="num {w5_cls}">{w5_s}</td>
+            </tr>
+            """
+        )
+
+    render_html(
+        f"""
+        <div class="ftable-wrap">
+            <table class="ftable">
+                <colgroup>
+                    <col style="width:24%;"/>
+                    <col style="width:32%;"/>
+                    <col style="width:22%;"/>
+                    <col style="width:22%;"/>
+                </colgroup>
+                <thead>
+                    <tr>
+                        <th>Datum</th>
+                        <th>EPS</th>
+                        <th class="num">Den +1</th>
+                        <th class="num">Týden +5d</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {"".join(body_rows)}
+                </tbody>
+            </table>
+        </div>
+        """
+    )
+
+
+def _render_quarterly_chart(q_rows: list[dict]) -> None:
+    """Tenký tmavý sloupcový graf Tržby vs. Free Cash Flow (v mld. USD, chronologicky zleva -> vpravo)."""
+    chron = list(reversed(q_rows))
+    x_labels = [str(q.get("quarter_label", "")) for q in chron]
+    rev_vals = [q.get("revenue_bn") for q in chron]
+    fcf_vals = [q.get("fcf_bn") for q in chron]
+
+    if not any(v is not None for v in rev_vals) and not any(v is not None for v in fcf_vals):
+        return
+
+    fcf_colors = ["#22c55e" if (v is None or v >= 0) else "#ef4444" for v in fcf_vals]
+
+    render_html(
+        """
+        <div class="chart-legend">
+            <span class="chart-leg-item">
+                <span class="chart-swatch" style="background:#38bdf8;"></span>
+                Tržby (mld. &#36;)
+            </span>
+            <span class="chart-leg-item">
+                <span class="chart-swatch" style="background:#22c55e;"></span>
+                Free Cash Flow (mld. &#36;)
+            </span>
+        </div>
+        """
+    )
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="Tržby",
+            x=x_labels,
+            y=rev_vals,
+            marker=dict(color="#38bdf8", line=dict(width=0)),
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            name="FCF",
+            x=x_labels,
+            y=fcf_vals,
+            marker=dict(color=fcf_colors, line=dict(width=0)),
+        )
+    )
+    fig.update_layout(
+        barmode="group",
+        bargap=0.28,
+        bargroupgap=0.08,
+        height=175,
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=44, r=8, t=8, b=26),
+        font=dict(family="Inter, -apple-system, sans-serif", size=10, color="#94a3b8"),
+        xaxis=dict(
+            type="category",
+            showgrid=False,
+            tickfont=dict(size=10, color="#94a3b8"),
+            fixedrange=True,
+        ),
+        yaxis=dict(
+            tickprefix="$",
+            ticksuffix="B",
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.10)",
+            zeroline=True,
+            zerolinecolor="rgba(148, 163, 184, 0.45)",
+            zerolinewidth=1,
+            tickfont=dict(size=10, color="#94a3b8"),
+            fixedrange=True,
+        ),
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"displayModeBar": False, "staticPlot": True},
+    )
+
+
+def _render_quarterly_html_table(q_rows: list[dict]) -> None:
+    """Vlastní tmavá 4sloupcová HTML tabulka (Kvartál | Tržby | Hrubá / Prov. | FCF) bez scrollu."""
+    body_rows: list[str] = []
+    for q in q_rows:
+        q_lbl = _html_safe_text(q.get("quarter_label", "—"))
+        rev_s = _html_safe_text(q.get("revenue_display", "—"))
+        rev_chg = str(q.get("rev_chg_display") or "").strip()
+        rev_sub = f'<span class="sub">{_html_safe_text(rev_chg)}</span>' if rev_chg else ""
+        mar_s = _html_safe_text(q.get("margins_display", "—"))
+
+        fcf_num = q.get("fcf")
+        fcf_cls = "pos" if (fcf_num is not None and fcf_num > 0) else ("neg" if (fcf_num is not None and fcf_num < 0) else "neu")
+        fcf_s = _html_safe_text(q.get("fcf_display", "—"))
+
+        body_rows.append(
+            f"""
+            <tr>
+                <td><b>{q_lbl}</b></td>
+                <td class="num">{rev_s}{rev_sub}</td>
+                <td class="num">{mar_s}</td>
+                <td class="num {fcf_cls}">{fcf_s}</td>
+            </tr>
+            """
+        )
+
+    render_html(
+        f"""
+        <div class="ftable-wrap">
+            <table class="ftable">
+                <colgroup>
+                    <col style="width:18%;"/>
+                    <col style="width:28%;"/>
+                    <col style="width:30%;"/>
+                    <col style="width:24%;"/>
+                </colgroup>
+                <thead>
+                    <tr>
+                        <th>Kvartál</th>
+                        <th class="num">Tržby</th>
+                        <th class="num">Hrubá / Prov.</th>
+                        <th class="num">FCF</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {"".join(body_rows)}
+                </tbody>
+            </table>
+        </div>
+        """
+    )
+
+
+def render_detail_hard_metrics_and_pead(
+    ticker: str,
+    metrics: dict | None,
+    pead: dict | None,
+    quarterly: dict | None = None,
+) -> None:
+    """Vykreslí přehled 6 tvrdých metrik, graf + tabulku 6 Earnings (PEAD) a kvartální vývoj metrik."""
     if is_private_ticker(ticker) or (metrics and metrics.get("is_private")):
         render_html(
             """
@@ -766,14 +1138,14 @@ def render_detail_hard_metrics_and_pead(ticker: str, metrics: dict | None, pead:
                 </div>
                 <div class="kpi">
                     <div class="kpi-lbl">Free Cash Flow</div>
-                    <div class="kpi-val {fcf_cls}" style="font-size:1.05rem;">{html_escape(fmt_usd_billions_cs(fcf_val))}</div>
-                    <div class="kpi-sub muted">Hotovost / Dluh: {html_escape(fmt_cash_vs_debt_cs(metrics.get("total_cash"), metrics.get("total_debt")))}</div>
+                    <div class="kpi-val {fcf_cls}" style="font-size:1.05rem;">{_html_safe_text(fmt_usd_billions_cs(fcf_val))}</div>
+                    <div class="kpi-sub muted">Hotovost / Dluh: {_html_safe_text(fmt_cash_vs_debt_cs(metrics.get("total_cash"), metrics.get("total_debt")))}</div>
                 </div>
             </div>
             """
         )
 
-    # Historie posledních 6 Earnings vs. reálný pohyb ceny (PEAD)
+    # Historie posledních 6 Earnings vs. reálný pohyb ceny (PEAD) — graf + čistá HTML tabulka
     render_html('<div class="ai-subhead">Historie posledních 6 Earnings vs. pohyb ceny (PEAD)</div>')
     if pead and pead.get("rows"):
         avg_disp = html_escape(str(pead.get("avg_abs_day1_display", "—")))
@@ -788,22 +1160,20 @@ def render_detail_hard_metrics_and_pead(ticker: str, metrics: dict | None, pead:
             </div>
             """
         )
-        pead_df = pd.DataFrame(
-            [
-                {
-                    "Datum": r["date_display"],
-                    "EPS Beat/Miss": r["eps_display"],
-                    "Reakce Den +1": r["day1_display"],
-                    "Další týden (+5 dnů)": r["week_after_display"],
-                    "Chování": r["behavior"],
-                }
-                for r in pead["rows"]
-            ]
-        )
-        st.dataframe(pead_df, use_container_width=True, hide_index=True)
+        _render_pead_chart(pead["rows"])
+        _render_pead_html_table(pead["rows"])
     else:
         note = (pead or {}).get("note") or "Historie proběhlých earnings nebyla pro tento ticker nalezena."
         render_html(f'<div class="empty-box">{html_escape(note)}</div>')
+
+    # Kvartální vývoj metrik (vázaný na earnings) — graf Tržby vs. FCF + čistá HTML tabulka
+    render_html('<div class="ai-subhead">Kvartální vývoj metrik (vázaný na Earnings)</div>')
+    if quarterly and quarterly.get("rows"):
+        _render_quarterly_chart(quarterly["rows"])
+        _render_quarterly_html_table(quarterly["rows"])
+    else:
+        q_note = (quarterly or {}).get("note") or "Čtvrtletní finanční výkazy nejsou pro tento ticker dostupné."
+        render_html(f'<div class="empty-box">{html_escape(q_note)}</div>')
 
 
 def render_ai_result(result: dict) -> None:
@@ -1629,15 +1999,17 @@ else:
             key="btn_run_detail_fund",
             use_container_width=True,
         ):
-            with st.spinner(f"Načítám tvrdá data, historii 6 Earnings (PEAD) a živé zprávy pro {selected_ticker}…"):
+            with st.spinner(f"Načítám tvrdá data, historii 6 Earnings (PEAD), kvartální výkazy a živé zprávy pro {selected_ticker}…"):
                 try:
                     t_metrics = cached_ticker_hard_metrics(selected_ticker)
                     t_pead = cached_ticker_pead(selected_ticker)
+                    t_quarterly = cached_ticker_quarterly(selected_ticker)
                     detail_res = run_detailed_fundamental(
                         gemini_api_key,
                         selected_ticker,
                         metrics=t_metrics,
                         pead=t_pead,
+                        quarterly=t_quarterly,
                     )
                     cache_map = st.session_state.setdefault("ai_detail_results", {})
                     cache_map[selected_ticker] = detail_res
@@ -1657,6 +2029,7 @@ else:
                 selected_ticker,
                 saved_detail.get("metrics"),
                 saved_detail.get("pead"),
+                saved_detail.get("quarterly"),
             )
             render_html('<div class="ai-subhead">Detailní fundamentální rozbor (Gemini)</div>')
             render_ai_result(saved_detail)

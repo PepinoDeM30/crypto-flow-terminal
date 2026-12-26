@@ -233,6 +233,7 @@ Dodržuj BEZ VÝJIMKY tato pravidla:
 _YF_CACHE_LOCK = threading.Lock()
 _YF_METRICS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _YF_PEAD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_YF_QUARTERLY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 DEFAULT_YF_CACHE_TTL = 3600
 
 
@@ -382,7 +383,8 @@ def fmt_usd_billions_cs(val: float | None) -> str:
     if a >= 1e9:
         bn = a / 1e9
         dec = 1 if bn < 100 else 0
-        return f"{sign}${bn:.{dec}f} mld.".replace(".", ",")
+        num_s = f"{bn:.{dec}f}".replace(".", ",")
+        return f"{sign}${num_s} mld."
     if a >= 1e6:
         mln = a / 1e6
         return f"{sign}${mln:.0f} mil."
@@ -1001,14 +1003,27 @@ def fetch_earnings_pead_history(
             )
             behavior = _classify_pead_behavior(day1_pct, week_after_pct)
 
+            eps_pair_str = ""
+            if rep["eps_actual"] is not None and rep["eps_estimate"] is not None:
+                a_s = f"{rep['eps_actual']:.2f}".replace(".", ",")
+                e_s = f"{rep['eps_estimate']:.2f}".replace(".", ",")
+                eps_pair_str = f"({a_s} vs {e_s})"
+            elif rep["eps_actual"] is not None:
+                a_s = f"{rep['eps_actual']:.2f}".replace(".", ",")
+                eps_pair_str = f"(EPS {a_s})"
+
             rows.append(
                 {
                     "report_date": r_date,
                     "date_display": r_date.strftime("%d. %m. %Y"),
+                    "date_short": f"{r_date.day}. {r_date.month}. {r_date.year % 100:02d}",
+                    "chart_label": f"{r_date.day}.{r_date.month}.{r_date.year % 100:02d}",
                     "session": session_tag,
                     "eps_actual": rep["eps_actual"],
                     "eps_estimate": rep["eps_estimate"],
                     "surprise_pct": rep["surprise_pct"],
+                    "eps_pct_display": fmt_pct_cs(rep["surprise_pct"], decimals=1, signed=True),
+                    "eps_pair_display": eps_pair_str,
                     "eps_display": _format_eps_beat_miss(
                         rep["eps_actual"], rep["eps_estimate"], rep["surprise_pct"]
                     ),
@@ -1038,6 +1053,279 @@ def fetch_earnings_pead_history(
         return out
     except Exception:
         empty_out["note"] = "Nepodařilo se načíst historii earnings z Yahoo Finance."
+        return empty_out
+
+
+# ==============================================================================
+# YFINANCE — HISTORIE KVARTÁLNÍCH METRIK (TRŽBY, MARŽE, FREE CASH FLOW)
+# ==============================================================================
+def _lookup_stmt_row_value(
+    df: pd.DataFrame | None,
+    col: Any,
+    row_candidates: tuple[str, ...],
+) -> float | None:
+    """Bezpečně vytáhne číselnou hodnotu z řádku finančního výkazu (case-insensitive)."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty or col is None:
+        return None
+    if col not in df.columns:
+        return None
+    idx_map = {str(idx).strip().lower(): idx for idx in df.index}
+    for name in row_candidates:
+        real_idx = idx_map.get(name.lower())
+        if real_idx is not None:
+            val = df.loc[real_idx, col]
+            if isinstance(val, pd.Series):
+                val = val.dropna().iloc[0] if not val.dropna().empty else None
+            num = _safe_num(val)
+            if num is not None:
+                return num
+    return None
+
+
+def _match_nearest_col(target_date: date, date_to_col: dict[date, Any], max_gap_days: int = 10) -> Any:
+    if target_date in date_to_col:
+        return date_to_col[target_date]
+    best_col = None
+    best_gap = max_gap_days + 1
+    for d, col in date_to_col.items():
+        gap = abs((d - target_date).days)
+        if gap < best_gap:
+            best_gap = gap
+            best_col = col
+    return best_col
+
+
+def _format_margin_pair_cs(gross_pct: float | None, oper_pct: float | None) -> str:
+    g = _safe_num(gross_pct)
+    o = _safe_num(oper_pct)
+    if g is None and o is None:
+        return "—"
+    g_s = f"{g:.1f}".replace(".", ",") if g is not None else "—"
+    o_s = f"{o:.1f}".replace(".", ",") if o is not None else "—"
+    return f"{g_s} / {o_s} %"
+
+
+def _quarter_label(d: date) -> str:
+    q = ((d.month - 1) // 3) + 1
+    return f"Q{q} {d.year % 100:02d}"
+
+
+def fetch_quarterly_metrics_history(
+    ticker: str,
+    *,
+    limit: int = 6,
+    cache_ttl: int = DEFAULT_YF_CACHE_TTL,
+) -> dict[str, Any]:
+    """Stáhne historii posledních 4–6 čtvrtletních výkazů z yfinance (Tržby, Hrubá/Provozní marže, FCF)."""
+    norm = normalize_stock_ticker(ticker)
+    empty_out: dict[str, Any] = {
+        "ticker": norm,
+        "is_private": is_private_ticker(norm),
+        "rows": [],
+        "note": "",
+    }
+    if not norm:
+        return empty_out
+
+    if empty_out["is_private"]:
+        empty_out["note"] = "Neveřejná firma bez burzovních čtvrtletních výkazů."
+        return empty_out
+
+    now_ts = time.time()
+    if cache_ttl > 0:
+        with _YF_CACHE_LOCK:
+            cached = _YF_QUARTERLY_CACHE.get(norm)
+            if cached and (now_ts - cached[0]) < cache_ttl:
+                return dict(cached[1])
+
+    if yf is None:
+        empty_out["note"] = "Knihovna yfinance není dostupná."
+        return empty_out
+
+    yahoo_sym = WATCHLIST_MAP[norm][3] if norm in WATCHLIST_MAP else norm
+    if not yahoo_sym:
+        empty_out["is_private"] = True
+        empty_out["note"] = "Neveřejná firma bez burzovních čtvrtletních výkazů."
+        return empty_out
+
+    try:
+        t = yf.Ticker(yahoo_sym)
+
+        inc_df: pd.DataFrame | None = None
+        for attr in ("quarterly_income_stmt", "quarterly_financials"):
+            try:
+                cand_df = getattr(t, attr, None)
+                if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
+                    inc_df = cand_df
+                    break
+            except Exception:
+                continue
+
+        cf_df: pd.DataFrame | None = None
+        for attr in ("quarterly_cashflow", "quarterly_cash_flow"):
+            try:
+                cand_df = getattr(t, attr, None)
+                if isinstance(cand_df, pd.DataFrame) and not cand_df.empty:
+                    cf_df = cand_df
+                    break
+            except Exception:
+                continue
+
+        if inc_df is None and cf_df is None:
+            empty_out["note"] = "Čtvrtletní výkazy nejsou pro tento ticker v Yahoo Finance dostupné."
+            return empty_out
+
+        inc_cols: dict[date, Any] = {}
+        if inc_df is not None:
+            for col in inc_df.columns:
+                d = _to_naive_date(col)
+                if d is not None:
+                    inc_cols[d] = col
+
+        cf_cols: dict[date, Any] = {}
+        if cf_df is not None:
+            for col in cf_df.columns:
+                d = _to_naive_date(col)
+                if d is not None:
+                    cf_cols[d] = col
+
+        # Sloučení dostupných období (primárně dle výsledovky, doplněno o cashflow)
+        all_dates: list[date] = sorted(inc_cols.keys(), reverse=True)
+        for d in sorted(cf_cols.keys(), reverse=True):
+            if _match_nearest_col(d, inc_cols, max_gap_days=10) is None:
+                all_dates.append(d)
+        all_dates = sorted(set(all_dates), reverse=True)
+
+        raw_periods: list[dict[str, Any]] = []
+        for p_date in all_dates:
+            i_col = _match_nearest_col(p_date, inc_cols, max_gap_days=10)
+            c_col = _match_nearest_col(p_date, cf_cols, max_gap_days=10)
+
+            revenue = _lookup_stmt_row_value(
+                inc_df,
+                i_col,
+                ("total revenue", "operating revenue", "revenue"),
+            )
+            gross_profit = _lookup_stmt_row_value(
+                inc_df,
+                i_col,
+                ("gross profit",),
+            )
+            operating_income = _lookup_stmt_row_value(
+                inc_df,
+                i_col,
+                (
+                    "operating income",
+                    "total operating income as reported",
+                    "operating income as reported",
+                    "ebit",
+                ),
+            )
+
+            fcf = _lookup_stmt_row_value(
+                cf_df,
+                c_col,
+                ("free cash flow",),
+            )
+            if fcf is None:
+                ocf = _lookup_stmt_row_value(
+                    cf_df,
+                    c_col,
+                    (
+                        "operating cash flow",
+                        "cash flow from continuing operating activities",
+                        "total cash from operating activities",
+                    ),
+                )
+                capex = _lookup_stmt_row_value(
+                    cf_df,
+                    c_col,
+                    (
+                        "capital expenditure",
+                        "capital expenditures",
+                        "purchase of ppe",
+                        "capital expenditure reported",
+                    ),
+                )
+                if ocf is not None and capex is not None:
+                    fcf = ocf - abs(capex)
+
+            # Přeskoč zcela prázdný sloupec bez tržeb i bez FCF
+            if revenue is None and fcf is None and operating_income is None:
+                continue
+
+            gross_margin_pct: float | None = None
+            if gross_profit is not None and revenue is not None and abs(revenue) > 1e-6:
+                gross_margin_pct = (gross_profit / revenue) * 100.0
+
+            oper_margin_pct: float | None = None
+            if operating_income is not None and revenue is not None and abs(revenue) > 1e-6:
+                oper_margin_pct = (operating_income / revenue) * 100.0
+
+            raw_periods.append(
+                {
+                    "period_date": p_date,
+                    "quarter_label": _quarter_label(p_date),
+                    "period_month_label": f"{p_date.month:02d}/{p_date.year}",
+                    "revenue": revenue,
+                    "revenue_bn": (revenue / 1e9) if revenue is not None else None,
+                    "revenue_display": fmt_usd_billions_cs(revenue),
+                    "gross_margin_pct": gross_margin_pct,
+                    "operating_margin_pct": oper_margin_pct,
+                    "margins_display": _format_margin_pair_cs(gross_margin_pct, oper_margin_pct),
+                    "fcf": fcf,
+                    "fcf_bn": (fcf / 1e9) if fcf is not None else None,
+                    "fcf_display": fmt_usd_billions_cs(fcf),
+                }
+            )
+
+        # Výpočet změny tržeb (YoY pokud je dostupný i+4, jinak QoQ pokud je i+1)
+        for idx, item in enumerate(raw_periods):
+            rev = item["revenue"]
+            rev_chg_pct: float | None = None
+            rev_chg_tag = ""
+            if rev is not None:
+                if idx + 4 < len(raw_periods):
+                    prev_yoy = raw_periods[idx + 4]["revenue"]
+                    if prev_yoy is not None and prev_yoy > 1e-6:
+                        rev_chg_pct = ((rev - prev_yoy) / prev_yoy) * 100.0
+                        rev_chg_tag = "YoY"
+                if rev_chg_pct is None and idx + 1 < len(raw_periods):
+                    prev_qoq = raw_periods[idx + 1]["revenue"]
+                    if prev_qoq is not None and prev_qoq > 1e-6:
+                        rev_chg_pct = ((rev - prev_qoq) / prev_qoq) * 100.0
+                        rev_chg_tag = "QoQ"
+            item["rev_chg_pct"] = rev_chg_pct
+            item["rev_chg_tag"] = rev_chg_tag
+            item["rev_chg_display"] = (
+                f"{fmt_pct_cs(rev_chg_pct, decimals=1, signed=True)} {rev_chg_tag}"
+                if rev_chg_pct is not None
+                else ""
+            )
+
+        selected = raw_periods[:limit]
+
+        # Pojistka proti kolizi popisků na ose X (např. 52/53týdenní fiskální rok)
+        seen_labels: dict[str, int] = {}
+        for item in selected:
+            lbl = item["quarter_label"]
+            seen_labels[lbl] = seen_labels.get(lbl, 0) + 1
+        for item in selected:
+            if seen_labels.get(item["quarter_label"], 0) > 1:
+                item["quarter_label"] = item["period_month_label"]
+
+        out = {
+            "ticker": norm,
+            "is_private": False,
+            "rows": selected,
+            "note": "" if selected else "Čtvrtletní výkazy neobsahují dostatek dat.",
+        }
+        if cache_ttl > 0:
+            with _YF_CACHE_LOCK:
+                _YF_QUARTERLY_CACHE[norm] = (now_ts, dict(out))
+        return out
+    except Exception:
+        empty_out["note"] = "Nepodařilo se načíst čtvrtletní výkazy z Yahoo Finance."
         return empty_out
 
 
@@ -1406,6 +1694,7 @@ def build_detailed_fundamental_prompt(
     rss_bundle: dict[str, Any],
     metrics: dict[str, Any] | None = None,
     pead: dict[str, Any] | None = None,
+    quarterly: dict[str, Any] | None = None,
 ) -> str:
     """Vytvoří prompt pro Detailní fundamentální rozbor 1 akcie s tvrdými daty, PEAD a živými RSS."""
     today = _today_iso_cs()
@@ -1455,6 +1744,17 @@ def build_detailed_fundamental_prompt(
             hard_lines.append(
                 f"- {r['date_display']} ({r['session']}): EPS {r['eps_display']} | "
                 f"Den +1: {r['day1_display']} | Další týden (+5 dnů): {r['week_after_display']} | {r['behavior']}"
+            )
+
+    if quarterly and quarterly.get("rows"):
+        hard_lines.append(
+            f"\n=== KVARTÁLNÍ VÝVOJ METRIK (POSLEDNÍCH {len(quarterly['rows'])} KVARTÁLŮ) ==="
+        )
+        for q in quarterly["rows"]:
+            chg = f" ({q['rev_chg_display']})" if q.get("rev_chg_display") else ""
+            hard_lines.append(
+                f"- {q['quarter_label']}: Tržby {q['revenue_display']}{chg} | "
+                f"Hrubá/Prov. marže {q['margins_display']} | FCF {q['fcf_display']}"
             )
 
     rss_lines: list[str] = [f"\n=== ŽIVÉ RSS ZPRÁVY PRO {norm} ({company_name}) ==="]
@@ -1712,13 +2012,15 @@ def run_detailed_fundamental(
     *,
     metrics: dict[str, Any] | None = None,
     pead: dict[str, Any] | None = None,
+    quarterly: dict[str, Any] | None = None,
     timeout: int = 100,
 ) -> dict[str, Any]:
-    """Stáhne tvrdá data + historii 6 Earnings (PEAD) + živé RSS pro 1 akcii a spustí rozbor."""
+    """Stáhne tvrdá data + historii 6 Earnings (PEAD) + kvartální výkazy + živé RSS pro 1 akcii."""
     hard_metrics = metrics if metrics is not None else fetch_ticker_hard_metrics(ticker)
     pead_data = pead if pead is not None else fetch_earnings_pead_history(ticker)
+    quarterly_data = quarterly if quarterly is not None else fetch_quarterly_metrics_history(ticker)
     rss_bundle = fetch_detailed_ticker_rss(ticker)
-    prompt = build_detailed_fundamental_prompt(ticker, rss_bundle, hard_metrics, pead_data)
+    prompt = build_detailed_fundamental_prompt(ticker, rss_bundle, hard_metrics, pead_data, quarterly_data)
     res = call_gemini_flash(
         api_key=api_key,
         user_prompt=prompt,
@@ -1731,6 +2033,7 @@ def run_detailed_fundamental(
     res["grounded"] = rss_bundle["total_articles"] > 0
     res["metrics"] = hard_metrics
     res["pead"] = pead_data
+    res["quarterly"] = quarterly_data
     return res
 
 
