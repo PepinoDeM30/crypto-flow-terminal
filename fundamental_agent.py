@@ -2038,6 +2038,430 @@ def run_detailed_fundamental(
 
 
 # ==============================================================================
+# CHYTRÉ UDÁLOSTNÍ ALERTY (3 SPOUŠTĚČE PRO TELEGRAM — TICHÝ REŽIM)
+# ==============================================================================
+def fmt_usd_price_cs(val: float | None) -> str:
+    """Formátuje burzovní zavírací cenu v USD (např. $142,80)."""
+    num = _safe_num(val)
+    if num is None:
+        return "—"
+    dec = 2 if abs(num) < 1000 else 1
+    s = f"{num:,.{dec}f}".replace(",", " ").replace(".", ",")
+    return f"${s}"
+
+
+def _parse_rss_xml_strict_hours(
+    xml_bytes: bytes,
+    source_fallback: str,
+    *,
+    max_age_hours: int = 24,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Přísný RSS parser: propustí POUZE články s platným pubDate za posledních max_age_hours hodin."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    items: list[dict[str, Any]] = []
+
+    for elem in root.findall(".//item"):
+        title = _clean_html_text(elem.findtext("title") or "", max_len=220)
+        link = (elem.findtext("link") or "").strip()
+        if not title or not link:
+            continue
+
+        pub_dt = _parse_pub_date(elem.findtext("pubDate") or "")
+        # Přísný 24h filtr: vyřadit starší i nedatované zprávy, aby se neopakoval šum
+        if pub_dt is None or pub_dt < cutoff:
+            continue
+
+        src_el = elem.find("source")
+        source_name = (
+            (src_el.text or "").strip() if src_el is not None and src_el.text else source_fallback
+        )
+        desc = _clean_html_text(elem.findtext("description") or "", max_len=200)
+        if desc and title.lower()[:40] in desc.lower():
+            desc = ""
+
+        items.append(
+            {
+                "title": title,
+                "uri": link,
+                "source": source_name,
+                "published_at": pub_dt,
+                "date_str": pub_dt.strftime("%Y-%m-%d %H:%M UTC"),
+                "summary": desc,
+            }
+        )
+
+    items.sort(key=lambda x: x["published_at"], reverse=True)
+    return items[:limit]
+
+
+def _fetch_google_news_24h(query: str, *, hours: int = 24, limit: int = 5, timeout: int = 10) -> list[dict[str, Any]]:
+    full_query = f"{query} when:1d"
+    url = (
+        f"https://news.google.com/rss/search?q={quote_plus(full_query)}"
+        "&hl=en-US&gl=US&ceid=US:en"
+    )
+    for attempt in range(2):
+        try:
+            resp = requests.get(url, headers=RSS_HEADERS, timeout=timeout)
+            if resp.status_code == 200:
+                return _parse_rss_xml_strict_hours(
+                    resp.content, "Google News", max_age_hours=hours, limit=limit
+                )
+            if resp.status_code == 429 and attempt == 0:
+                time.sleep(2.5)
+                continue
+            return []
+        except Exception:
+            return []
+    return []
+
+
+def _fetch_yahoo_news_24h(symbol: str, *, hours: int = 24, limit: int = 6, timeout: int = 10) -> list[dict[str, Any]]:
+    sym = quote_plus(symbol.strip().upper())
+    url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}&region=US&lang=en-US"
+    try:
+        resp = requests.get(url, headers=RSS_HEADERS, timeout=timeout)
+        if resp.status_code != 200:
+            return []
+        return _parse_rss_xml_strict_hours(
+            resp.content, "Yahoo Finance", max_age_hours=hours, limit=limit
+        )
+    except Exception:
+        return []
+
+
+def fetch_watchlist_rss_24h(hours: int = 24) -> dict[str, Any]:
+    """Stáhne přísně jen čerstvé RSS titulky za posledních 24 hodin pro všech 19 firem."""
+    ticker_articles: dict[str, list[dict[str, Any]]] = {t: [] for t, _, _ in WATCHLIST}
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        yahoo_futs = {
+            pool.submit(_fetch_yahoo_news_24h, y_sym, hours=hours, limit=6): ticker
+            for ticker, _, _, _, y_sym in WATCHLIST_SPECS
+            if y_sym
+        }
+        for fut in as_completed(yahoo_futs):
+            ticker = yahoo_futs[fut]
+            try:
+                ticker_articles[ticker] = _dedupe_articles(fut.result(), limit=5)
+            except Exception:
+                ticker_articles[ticker] = []
+
+    # Šetrně sériově přes Google News RSS pro SPCX, ANT a tickery bez 24h Yahoo zpráv
+    gnews_jobs: list[tuple[str, str]] = []
+    for ticker, _, _, g_query, y_sym in WATCHLIST_SPECS:
+        if y_sym is None or len(ticker_articles.get(ticker, [])) == 0:
+            gnews_jobs.append((ticker, g_query))
+
+    for idx, (ticker, g_query) in enumerate(gnews_jobs):
+        if idx > 0:
+            time.sleep(1.1)
+        items = _fetch_google_news_24h(g_query, hours=hours, limit=5)
+        if items:
+            ticker_articles[ticker] = _dedupe_articles(
+                ticker_articles.get(ticker, []) + items, limit=5
+            )
+
+    total = sum(len(v) for v in ticker_articles.values())
+    return {"tickers": ticker_articles, "total_articles": total}
+
+
+def collect_earnings_alerts(
+    metrics_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """SPOUŠTĚČ 1: Blížící se Earnings přesně za 7 dní (s ošetřením víkendu) nebo za 1 obchodní den."""
+    ref = today or _today_us_date()
+    is_friday = ref.weekday() == 4
+    m_map = metrics_map if metrics_map is not None else fetch_watchlist_hard_metrics()
+
+    triggered: list[dict[str, Any]] = []
+    for ticker, name, _ in WATCHLIST:
+        m = m_map.get(ticker)
+        if not m or m.get("is_private"):
+            continue
+        ern_date = m.get("next_earnings_date")
+        if not isinstance(ern_date, date):
+            continue
+        days = (ern_date - ref).days
+
+        # Přesné jednorázové okno pro Po–Pá běhy po zavření US trhu (bez duplicit):
+        # - 1 obchodní den předem: days == 1 (Po–Pá) + v pátek days in (2, 3) pro pondělní reporty
+        # - 7 dní předem: days == 7 (Po–Pá) + v pátek days in (8, 9) pro vzácné víkendové reporty
+        hit_1d = (days == 1) or (is_friday and days in (2, 3))
+        hit_7d = (days == 7) or (is_friday and days in (8, 9))
+        if not (hit_1d or hit_7d):
+            continue
+
+        pead = fetch_earnings_pead_history(ticker, limit=6)
+        triggered.append(
+            {
+                "ticker": ticker,
+                "name": name,
+                "earnings_date": ern_date,
+                "date_str": f"{ern_date.day}. {ern_date.month}. {ern_date.year}",
+                "days": days,
+                "countdown_str": _days_cs(days),
+                "window_type": "1d" if hit_1d else "7d",
+                "avg_jump_display": pead.get("avg_abs_day1_display", "—"),
+            }
+        )
+
+    triggered.sort(key=lambda x: (x["days"], x["ticker"]))
+    return triggered
+
+
+def _fetch_single_daily_move(
+    ticker: str,
+    name: str,
+    yahoo_sym: str,
+    *,
+    today_us: date,
+    threshold_pct: float = 5.0,
+    allow_stale_session: bool = False,
+) -> dict[str, Any] | None:
+    if yf is None:
+        return None
+    try:
+        t = yf.Ticker(yahoo_sym)
+        hist = t.history(period="2mo", interval="1d", auto_adjust=False)
+        if not isinstance(hist, pd.DataFrame) or hist.empty or "Close" not in hist.columns:
+            return None
+
+        close_ser = hist["Close"].iloc[:, 0] if isinstance(hist["Close"], pd.DataFrame) else hist["Close"]
+        vol_ser = None
+        if "Volume" in hist.columns:
+            vol_ser = hist["Volume"].iloc[:, 0] if isinstance(hist["Volume"], pd.DataFrame) else hist["Volume"]
+
+        bars: list[tuple[date, float, float | None]] = []
+        for idx_val, c_raw in close_ser.items():
+            d_val = _to_naive_date(idx_val)
+            c_num = _safe_num(c_raw)
+            if d_val is None or c_num is None or c_num <= 0:
+                continue
+            v_num = _safe_num(vol_ser.loc[idx_val]) if vol_ser is not None and idx_val in vol_ser.index else None
+            if bars and bars[-1][0] == d_val:
+                bars[-1] = (d_val, c_num, v_num)
+            else:
+                bars.append((d_val, c_num, v_num))
+
+        if len(bars) < 2:
+            return None
+
+        last_date, last_close, last_vol = bars[-1]
+        _, prev_close, _ = bars[-2]
+        if prev_close <= 0:
+            return None
+
+        # Na burzovní svátek v USA (kdy dnes nebyla seance) neopakuj včerejší pohyb
+        if not allow_stale_session and last_date < today_us:
+            return None
+
+        chg_pct = ((last_close - prev_close) / prev_close) * 100.0
+        if abs(chg_pct) < threshold_pct:
+            return None
+
+        prev_vols = [v for _, _, v in bars[:-1][-20:] if v is not None and v > 0]
+        rel_vol: float | None = None
+        if last_vol is not None and last_vol > 0 and prev_vols:
+            avg_vol = sum(prev_vols) / len(prev_vols)
+            if avg_vol > 0:
+                rel_vol = last_vol / avg_vol
+
+        return {
+            "ticker": ticker,
+            "name": name,
+            "bar_date": last_date,
+            "close_usd": last_close,
+            "close_display": fmt_usd_price_cs(last_close),
+            "chg_pct": chg_pct,
+            "chg_display": fmt_pct_cs(chg_pct, decimals=1, signed=True),
+            "rel_volume": rel_vol,
+            "rel_volume_display": f"{rel_vol:.1f}×".replace(".", ",") if rel_vol is not None else "—",
+            "direction": "up" if chg_pct > 0 else "down",
+        }
+    except Exception:
+        return None
+
+
+def collect_daily_move_alerts(
+    *,
+    threshold_pct: float = 5.0,
+    allow_stale_session: bool = False,
+    timeout_total: float = 40.0,
+) -> list[dict[str, Any]]:
+    """SPOUŠTĚČ 2: Silný/slabý Daily Close (>= +5,0 % nebo <= -5,0 %) u 17 veřejných tickerů."""
+    today_us = _today_us_date()
+    public_specs = [
+        (t, name, y_sym)
+        for t, name, _, _, y_sym in WATCHLIST_SPECS
+        if y_sym is not None and t not in PRIVATE_TICKERS
+    ]
+    if yf is None or not public_specs:
+        return []
+
+    alerts: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {
+            pool.submit(
+                _fetch_single_daily_move,
+                t,
+                name,
+                y_sym,
+                today_us=today_us,
+                threshold_pct=threshold_pct,
+                allow_stale_session=allow_stale_session,
+            ): t
+            for t, name, y_sym in public_specs
+        }
+        try:
+            for fut in as_completed(futs, timeout=timeout_total):
+                try:
+                    item = fut.result(timeout=1.0)
+                    if item is not None:
+                        alerts.append(item)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    alerts.sort(key=lambda x: abs(x["chg_pct"]), reverse=True)
+    return alerts
+
+
+def collect_major_news_alerts_24h(
+    api_key: str,
+    *,
+    hours: int = 24,
+    timeout: int = 90,
+) -> list[str]:
+    """SPOUŠTĚČ 3: Zásadní fundamentální zpráva za posledních 24 h (přísný filtr Gemini)."""
+    rss_24h = fetch_watchlist_rss_24h(hours=hours)
+    if rss_24h["total_articles"] == 0:
+        return []
+
+    ticker_map = rss_24h["tickers"]
+    feed_lines: list[str] = []
+    for ticker, name, note, _, _ in WATCHLIST_SPECS:
+        items = ticker_map.get(ticker) or []
+        if not items:
+            continue
+        feed_lines.append(f"\n{ticker} ({name} — {note}):")
+        for it in items:
+            extra = f" | {it['summary']}" if it.get("summary") else ""
+            feed_lines.append(f"  - [{it['date_str']} | {it['source']}] {it['title']}{extra}")
+
+    if not feed_lines:
+        return []
+
+    today = _today_iso_cs()
+    prompt = (
+        f"Dnešní datum: {today}.\n"
+        "Jsi extrémně přísný filtr zásadních korporátních zpráv. Níže jsou titulky za posledních 24 hodin "
+        "pro sledovaný watchlist 19 firem.\n\n"
+        "=== ČERSTVÉ RSS TITULKY (POSLEDNÍCH 24 HODIN) ===\n"
+        + "\n".join(feed_lines)
+        + "\n\n"
+        "EXTRÉMNĚ PŘÍSNÁ FILTRAČNÍ PRAVIDLA:\n"
+        "1. IGNORUJ A ZAHODIT VŠECHNO TOTO:\n"
+        "   - obecné tržní komentáře a makro články bez dopadu na konkrétní firmu,\n"
+        "   - investiční tipy ('best stocks to buy', 'should you buy X', 'why I bought/sold'),\n"
+        "   - rutinní úpravy cílových cen (price target) a analytických doporučení bank,\n"
+        "   - podcasty, názory komentátorů, klikbajt, nepodložené spekulace, běžné marketingové zprávy.\n"
+        "2. PROPUSTIT POUZE TVRDÉ, KONKRÉTNÍ, CENOTVORNÉ UDÁLOSTI PRO KONKRÉTNÍ FIRMU Z WATCHLISTU:\n"
+        "   - nečekaná změna výhledu (guidance raise / cut / profit warning),\n"
+        "   - čerstvě zveřejněné čtvrtletní hospodářské výsledky (earnings),\n"
+        "   - velká akvizice, fúze nebo strategický odprodej,\n"
+        "   - nové embargo, exportní omezení, tvrdý regulační zásah nebo velká žaloba,\n"
+        "   - zisk nebo ztráta obří zakázky / klíčového zákazníka,\n"
+        "   - náhlý odchod CEO / CFO nebo závažný skandál ve vedení,\n"
+        "   - nová emise akcií / ředění (offering / dilution),\n"
+        "   - u SPCX (SpaceX / xAI — NIKDY SPAC ETF) nebo ANT (Anthropic): konkrétní zpráva o IPO, valuaci nebo lockup expiraci.\n\n"
+        "FORMÁT VÝSTUPU:\n"
+        "- Pokud ŽÁDNÝ titulek nesplňuje tuto vysokou laťku, odpověz POUZE jedním slovem: NONE\n"
+        "- Pokud alespoň jeden titulek laťku splňuje, vypiš VÝHRADNĚ odrážky (česky, bez TA, bez rad kup/prodej, bez úvodu i závěru):\n"
+        "- **TICKER (Název)** — 1–2 věcné věty o konkrétní události.\n"
+        "- Nevypisuj firmy, u kterých se nic zásadního nestalo."
+    )
+
+    res = call_gemini_flash(
+        api_key=api_key,
+        user_prompt=prompt,
+        timeout=timeout,
+        temperature=0.1,
+        max_output_tokens=2048,
+    )
+    raw_text = (res.get("text") or "").strip()
+    if not raw_text:
+        return []
+
+    first_token = re.sub(r"[^A-Za-z]", "", raw_text.splitlines()[0].strip()).upper()
+    if first_token == "NONE" or raw_text.upper() in ("NONE", "NONE."):
+        return []
+
+    valid_tickers = {t for t, _, _ in WATCHLIST}
+    alerts: list[str] = []
+    for raw_line in raw_text.splitlines():
+        s = raw_line.strip()
+        if not s or s.upper() in ("NONE", "NONE."):
+            continue
+        cleaned = re.sub(r"^[-*•]\s*", "", s).strip()
+        if not cleaned:
+            continue
+        # Ověř, že řádek skutečně odkazuje na některý z 19 sledovaných tickerů
+        plain = re.sub(r"[*_`]", "", cleaned)
+        m_t = re.match(r"^([A-Z]{2,5})\b", plain)
+        if m_t and m_t.group(1) in valid_tickers:
+            alerts.append(cleaned)
+        elif any(
+            (name.lower() in plain.lower())
+            for _, name, _ in WATCHLIST
+        ):
+            alerts.append(cleaned)
+
+    return alerts
+
+
+def run_smart_alerts(
+    api_key: str,
+    *,
+    move_threshold_pct: float = 5.0,
+    news_hours: int = 24,
+    allow_stale_session: bool = False,
+) -> dict[str, Any]:
+    """Vyhodnotí všechny 3 spouštěče chytrých alertů pro 19 firem watchlistu."""
+    metrics_map = fetch_watchlist_hard_metrics()
+    earnings_alerts = collect_earnings_alerts(metrics_map)
+    move_alerts = collect_daily_move_alerts(
+        threshold_pct=move_threshold_pct,
+        allow_stale_session=allow_stale_session,
+    )
+    news_alerts: list[str] = []
+    news_error: str | None = None
+    try:
+        news_alerts = collect_major_news_alerts_24h(api_key, hours=news_hours)
+    except Exception as exc:
+        news_error = str(exc)
+
+    has_any = bool(earnings_alerts or move_alerts or news_alerts)
+    return {
+        "has_alerts": has_any,
+        "earnings_alerts": earnings_alerts,
+        "move_alerts": move_alerts,
+        "news_alerts": news_alerts,
+        "news_error": news_error,
+        "generated_at": datetime.now(timezone.utc),
+    }
+
+
+# ==============================================================================
 # BEZPEČNÉ FORMÁTOVÁNÍ PRO TELEGRAM (HTML + DĚLENÍ VŽDY PO CELÝCH ŘÁDCÍCH)
 # ==============================================================================
 def _format_inline_md_to_html(escaped_line: str) -> str:

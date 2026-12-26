@@ -1,16 +1,22 @@
-name: Denní Fundamentální Radar (Telegram)
+name: Chytré Alerty Watchlistu (Telegram)
 
 on:
   schedule:
-    # Pondělí až pátek ve 13:30 UTC (14:30 CET / 15:30 CEST)
-    - cron: '30 13 * * 1-5'
+    # Pondělí až pátek ve 21:20 UTC (22:20 CET — po zavření US burzy)
+    - cron: '20 21 * * 1-5'
   workflow_dispatch:
+    inputs:
+      force_test:
+        description: 'Poslat krátký testovací ping na Telegram i bez reálného alertu'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  send-daily-radar:
+  run-smart-alerts:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -26,9 +32,10 @@ jobs:
       - name: Instalace závislostí
         run: python -m pip install --upgrade pip && pip install --no-cache-dir requests pandas yfinance
 
-      - name: Spuštění denního radaru a odeslání na Telegram
+      - name: Kontrola chytrých alertů (tichý režim)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FORCE_TEST: ${{ github.event.inputs.force_test || 'false' }}
         run: python daily_radar.py

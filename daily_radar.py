@@ -1,17 +1,19 @@
-"""Automatický denní fundamentální radar pro Telegram (GitHub Actions).
+"""Chytré událostní alerty na Telegram (GitHub Actions — tichý režim).
 
-Spouští stejný 'Rychlý radar' (tvrdá data yfinance + živé RSS + Gemini 3.5 Flash-Lite)
-pro všech 19 sledovaných firem jako app.py a odesílá výsledek na Telegram:
-  - Makro shrnutí
-  - 📅 Blížící se Earnings (do 14 dní, případně 3 nejbližší termíny)
-  - Sledovaný watchlist (19 firem) se semafory, přesnými tickery (včetně VRT (Vertiv))
-    a stručnými faktickými štítky [Fwd P/E ... | ...% z High | Ern ...]
-  - Bezpečné HTML escapování a dělení VŽDY po celých řádcích ('\\n') pod limit 4096 znaků.
+Neposílá každodenní obecné přehledy ani makro shrnutí.
+Odesílá zprávu POUZE pokud u některé z 19 sledovaných firem nastane alespoň 1 ze 3 spouštěčů:
+  1. 📅 EARNINGS ALERT — přesně za 7 dní (s ošetřením víkendu) nebo za 1 obchodní den (+ průměrný skok Den +1)
+  2. ⚡ SILNÝ DENNÍ POHYB — poslední uzavřený Daily Close >= +5,0 % (🟢) nebo <= -5,0 % (🔴) + relativní objem
+  3. 🚨 ZÁSADNÍ ZPRÁVA — přísně vyfiltrovaná cenotvorná korporátní událost z RSS za posledních 24 hodin
+
+Pokud se nespustí žádný alert (a není zapnutý FORCE_TEST), script zaloguje
+'Žádný alert — Telegram zůstává tichý' a na Telegram nic neposílá.
 
 Všechny klíče se čtou výhradně z proměnných prostředí (os.environ):
   - GEMINI_API_KEY
   - TELEGRAM_BOT_TOKEN
   - TELEGRAM_CHAT_ID
+  - FORCE_TEST (volitelné: 'true' pro ruční testovací ping z workflow_dispatch)
 """
 
 from __future__ import annotations
@@ -27,14 +29,11 @@ import requests
 
 from fundamental_agent import (
     WATCHLIST,
-    enrich_radar_text_with_metrics,
-    get_upcoming_earnings_summary,
     markdown_to_telegram_html,
-    run_quick_radar,
+    run_smart_alerts,
     split_telegram_messages,
 )
 
-# Bezpečný limit ponechává rezervu pro hlavičku části "(1/2)" pod Telegram limitem 4096 znaků
 TELEGRAM_SAFE_LIMIT = 3850
 
 
@@ -53,6 +52,15 @@ def _get_required_env(name: str) -> str:
     if not val:
         raise RuntimeError(f"Chybí povinná proměnná prostředí: {name}")
     return val
+
+
+def _is_force_test() -> bool:
+    return str(os.environ.get("FORCE_TEST", "false") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _strip_html_tags(text: str) -> str:
@@ -84,7 +92,6 @@ def send_telegram_chunk(
             return
         raise RuntimeError(f"Telegram API vrátilo chybu: {data.get('description', 'neznámá chyba')}")
 
-    # Pojistka: pokud by Telegram odmítl HTML formátování (HTTP 400), odešli čistý text bez useknutí slova
     if resp.status_code == 400:
         plain_chunks = split_telegram_messages(_strip_html_tags(html_text), max_len=3950)
         for p_chunk in plain_chunks:
@@ -116,84 +123,80 @@ def send_telegram_chunk(
     raise RuntimeError(f"Telegram API vrátilo HTTP {resp.status_code}: {desc}")
 
 
-def _build_earnings_html_block(metrics_map: dict[str, dict[str, Any]]) -> str:
-    """Sestaví sekci '📅 Blížící se Earnings (do 14 dní)' (nebo 3 nejbližší termíny)."""
-    soon, upcoming = get_upcoming_earnings_summary(metrics_map, within_days=14)
-    lines: list[str] = ["<b>📅 Blížící se Earnings (do 14 dní)</b>"]
-    if soon:
-        for m in soon:
-            t_safe = html_escape(str(m["ticker"]), quote=False)
-            n_safe = html_escape(str(m["name"]), quote=False)
-            d_safe = html_escape(str(m["earnings_display"]), quote=False)
-            lines.append(f"• 🔴 <b>{t_safe} ({n_safe})</b> — {d_safe}")
-    elif upcoming:
-        lines.append("<i>Žádné do 14 dní — 3 nejbližší termíny ze seznamu:</i>")
-        for m in upcoming[:3]:
-            t_safe = html_escape(str(m["ticker"]), quote=False)
-            n_safe = html_escape(str(m["name"]), quote=False)
-            d_safe = html_escape(str(m["earnings_display"]), quote=False)
-            lines.append(f"• <b>{t_safe} ({n_safe})</b> — {d_safe}")
-    else:
-        lines.append("<i>Termíny výsledků nejsou aktuálně u Yahoo Finance k dispozici.</i>")
-    return "\n".join(lines)
-
-
-def _insert_earnings_after_macro(body_html: str, earnings_block: str) -> str:
-    """Vloží sekci Blížící se Earnings přesně pod Makro shrnutí a nad Watchlist radar."""
-    if not earnings_block:
-        return body_html
-
-    lines = body_html.splitlines()
-    insert_idx: int | None = None
-    for idx, line in enumerate(lines):
-        low = line.strip().lower()
-        if "watchlist" in low and line.strip().startswith("<b>"):
-            insert_idx = idx
-            break
-    if insert_idx is None:
-        for idx, line in enumerate(lines):
-            if re.match(r"^(?:•\s*)?[🟢🟡🔴]", line.strip()):
-                insert_idx = idx
-                break
-
-    if insert_idx is None:
-        return f"{body_html}\n\n{earnings_block}".strip()
-
-    before = "\n".join(lines[:insert_idx]).rstrip()
-    after = "\n".join(lines[insert_idx:]).lstrip()
-    if before:
-        return f"{before}\n\n{earnings_block}\n\n{after}".strip()
-    return f"{earnings_block}\n\n{after}".strip()
-
-
-def build_telegram_messages(radar_result: dict[str, Any]) -> list[str]:
-    """Sestaví finální HTML zprávy pro Telegram dělené VŽDY po celých řádcích pod limit 4096 znaků."""
+def build_alert_messages(alerts_data: dict[str, Any]) -> list[str]:
+    """Sestaví přehlednou českou zprávu na Telegram pouze ze sekcí, které skutečně nastaly."""
     ts_label = html_escape(_now_prague_label(), quote=False)
-    model_name = html_escape(str(radar_result.get("model", "gemini-3.5-flash-lite")), quote=False)
-    rss_cnt = int(radar_result.get("rss_count") or len(radar_result.get("sources") or []))
-    src_note = f" • {rss_cnt} živých RSS zpráv" if rss_cnt else ""
+    sections: list[str] = []
+
+    # 1) 📅 EARNINGS ALERT
+    earnings_alerts = alerts_data.get("earnings_alerts") or []
+    if earnings_alerts:
+        e_lines = ["<b>📅 EARNINGS ALERT</b>"]
+        for item in earnings_alerts:
+            t_s = html_escape(str(item["ticker"]), quote=False)
+            n_s = html_escape(str(item["name"]), quote=False)
+            d_s = html_escape(str(item["date_str"]), quote=False)
+            cd_s = html_escape(str(item["countdown_str"]), quote=False)
+            jump_s = html_escape(str(item.get("avg_jump_display", "—")), quote=False)
+            badge = "🔴" if item.get("window_type") == "1d" else "🟡"
+            e_lines.append(
+                f"• {badge} <b>{t_s} ({n_s})</b> — {d_s} ({cd_s}) | "
+                f"Prům. skok Den +1: <b>{jump_s}</b>"
+            )
+        sections.append("\n".join(e_lines))
+
+    # 2) ⚡ SILNÝ DENNÍ POHYB
+    move_alerts = alerts_data.get("move_alerts") or []
+    if move_alerts:
+        m_lines = ["<b>⚡ SILNÝ DENNÍ POHYB</b>"]
+        for item in move_alerts:
+            icon = "🟢" if item.get("direction") == "up" else "🔴"
+            t_s = html_escape(str(item["ticker"]), quote=False)
+            n_s = html_escape(str(item["name"]), quote=False)
+            chg_s = html_escape(str(item["chg_display"]), quote=False)
+            px_s = html_escape(str(item["close_display"]), quote=False)
+            vol_s = html_escape(str(item["rel_volume_display"]), quote=False)
+            m_lines.append(
+                f"• {icon} <b>{t_s} ({n_s})</b> <b>{chg_s}</b> | Close {px_s} | Objem {vol_s}"
+            )
+        sections.append("\n".join(m_lines))
+
+    # 3) 🚨 ZÁSADNÍ ZPRÁVA (24 h)
+    news_alerts = alerts_data.get("news_alerts") or []
+    if news_alerts:
+        n_lines = ["<b>🚨 ZÁSADNÍ ZPRÁVA (24 h)</b>"]
+        for raw_alert in news_alerts:
+            formatted = markdown_to_telegram_html(f"- {raw_alert}")
+            if formatted:
+                n_lines.append(formatted)
+        if len(n_lines) > 1:
+            sections.append("\n".join(n_lines))
+
+    if not sections:
+        return []
 
     header = (
-        f"<b>📡 DENNÍ FUNDAMENTÁLNÍ RADAR ({len(WATCHLIST)} firem)</b>\n"
-        f"<i>{ts_label} • {model_name}{src_note}</i>\n"
+        f"<b>🔔 CHYTRÉ ALERTY WATCHLISTU ({len(WATCHLIST)} firem)</b>\n"
+        f"<i>{ts_label}</i>"
     )
-
-    metrics_map = radar_result.get("metrics_map") or {}
-    # Zajistí přesné tickery (včetně VRT (Vertiv)) a doplní faktické štítky [Fwd P/E ... | -9% z High | Ern ...]
-    enriched_md = enrich_radar_text_with_metrics(radar_result.get("text", ""), metrics_map)
-    body_html = markdown_to_telegram_html(enriched_md)
-
-    earnings_block = _build_earnings_html_block(metrics_map)
-    body_with_earnings = _insert_earnings_after_macro(body_html, earnings_block)
-
-    footer = "\n<i>Tvrdá data (yfinance) + živé RSS — bez TA a bez investičních rad.</i>"
-    full_html = f"{header}\n{body_with_earnings}\n{footer}".strip()
+    footer = "<i>Pouze událostní fakta — bez technické analýzy a bez investičních rad.</i>"
+    full_html = f"{header}\n\n" + "\n\n".join(sections) + f"\n\n{footer}"
 
     chunks = split_telegram_messages(full_html, max_len=TELEGRAM_SAFE_LIMIT)
     if len(chunks) > 1:
         total = len(chunks)
         return [f"<i>({idx}/{total})</i>\n{chunk}" for idx, chunk in enumerate(chunks, start=1)]
     return chunks
+
+
+def build_force_test_message() -> str:
+    ts_label = html_escape(_now_prague_label(), quote=False)
+    return (
+        f"<b>✅ Test chytrých alertů OK</b>\n"
+        f"<i>{ts_label}</i>\n\n"
+        f"Zkontrolováno všech {len(WATCHLIST)} firem watchlistu — aktuálně se nespustil žádný ze 3 alertů "
+        f"(tichý režim funguje správně)."
+    )
 
 
 def main() -> int:
@@ -205,25 +208,43 @@ def main() -> int:
         print(f"[CHYBA KONFIGURACE] {exc}", file=sys.stderr)
         return 1
 
-    print(f"[INFO] Spouštím Rychlý radar (yfinance + živé RSS) pro {len(WATCHLIST)} firem...")
-    try:
-        result = run_quick_radar(gemini_api_key)
-    except Exception as exc:
-        print(f"[CHYBA GEMINI] {exc}", file=sys.stderr)
-        return 1
-
-    messages = build_telegram_messages(result)
-    if not messages:
-        print("[CHYBA] Prázdný výstup k odeslání na Telegram.", file=sys.stderr)
-        return 1
-
-    metrics_map = result.get("metrics_map") or {}
-    soon_list, _ = get_upcoming_earnings_summary(metrics_map, within_days=14)
+    force_test = _is_force_test()
     print(
-        f"[INFO] Radar vygenerován (model={result.get('model')}, "
-        f"rss_zprav={result.get('rss_count', 0)}, "
-        f"earnings_do_14d={len(soon_list)}, částí pro Telegram={len(messages)})."
+        f"[INFO] Spouštím kontrolu chytrých alertů pro {len(WATCHLIST)} firem "
+        f"(force_test={force_test})..."
     )
+
+    try:
+        alerts_data = run_smart_alerts(gemini_api_key)
+    except Exception as exc:
+        print(f"[CHYBA ALERTŮ] {exc}", file=sys.stderr)
+        return 1
+
+    e_cnt = len(alerts_data.get("earnings_alerts") or [])
+    m_cnt = len(alerts_data.get("move_alerts") or [])
+    n_cnt = len(alerts_data.get("news_alerts") or [])
+    print(
+        f"[INFO] Výsledek kontroly: earnings_alerty={e_cnt}, "
+        f"silne_pohyby={m_cnt}, zasadni_zpravy_24h={n_cnt}."
+    )
+
+    if alerts_data.get("news_error"):
+        print(f"[VAROVÁNÍ RSS/GEMINI] {alerts_data['news_error']}", file=sys.stderr)
+
+    messages = build_alert_messages(alerts_data)
+    if not messages:
+        if force_test:
+            print("[INFO] Žádný reálný alert, ale force_test=true — odesílám testovací ping.")
+            try:
+                send_telegram_chunk(telegram_token, telegram_chat_id, build_force_test_message())
+                print("[OK] Testovací ping úspěšně odeslán na Telegram.")
+                return 0
+            except Exception as exc:
+                print(f"[CHYBA TELEGRAM] Testovací ping selhal: {exc}", file=sys.stderr)
+                return 1
+
+        print("Žádný alert — Telegram zůstává tichý")
+        return 0
 
     for idx, msg in enumerate(messages, start=1):
         try:
@@ -235,7 +256,7 @@ def main() -> int:
         if idx < len(messages):
             time.sleep(0.6)
 
-    print("[OK] Denní fundamentální radar úspěšně odeslán na Telegram.")
+    print("[OK] Chytré alerty úspěšně odeslány na Telegram.")
     return 0
 
 

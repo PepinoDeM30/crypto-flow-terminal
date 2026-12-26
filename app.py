@@ -14,19 +14,15 @@ import streamlit as st
 from fundamental_agent import (
     WATCHLIST,
     build_selectable_tickers,
-    build_watchlist_metrics_rows,
     fetch_earnings_pead_history,
     fetch_quarterly_metrics_history,
     fetch_ticker_hard_metrics,
-    fetch_watchlist_hard_metrics,
     fmt_cash_vs_debt_cs,
     fmt_pct_cs,
     fmt_pe_cs,
     fmt_usd_billions_cs,
-    get_upcoming_earnings_summary,
     is_private_ticker,
     run_detailed_fundamental,
-    run_quick_radar,
 )
 
 # ==============================================================================
@@ -171,30 +167,51 @@ render_html(
     }
     .portfolio-head {
         display: flex;
-        justify-content: space-between;
+        flex-direction: column;
         align-items: center;
-        margin: 1.2rem 0 0.6rem 0;
-        gap: 0.5rem;
+        justify-content: center;
+        text-align: center;
+        margin: 1.25rem 0 0.7rem 0;
+        gap: 0.36rem;
     }
     .portfolio-title {
-        font-size: 1.06rem;
+        font-size: 1.12rem;
+        font-weight: 800;
+        letter-spacing: 0.10em;
+        text-transform: uppercase;
+        color: #f8fafc;
+        padding-bottom: 0.28rem;
+        border-bottom: 2px solid #2563eb;
+        line-height: 1.15;
+    }
+    .portfolio-meta {
+        font-size: 0.73rem;
+        font-weight: 700;
+        color: #60a5fa;
+        background: rgba(37, 99, 235, 0.14);
+        border: 1px solid rgba(59, 130, 246, 0.34);
+        border-radius: 999px;
+        padding: 0.14rem 0.62rem;
+        white-space: nowrap;
+    }
+    .section-center-head {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        margin: 1.35rem 0 0.7rem 0;
+        gap: 0.34rem;
+    }
+    .section-center-title {
+        font-size: 1.04rem;
         font-weight: 800;
         letter-spacing: 0.09em;
         text-transform: uppercase;
         color: #f8fafc;
-        border-left: 3px solid #38bdf8;
-        padding-left: 0.58rem;
+        padding-bottom: 0.26rem;
+        border-bottom: 2px solid #2563eb;
         line-height: 1.15;
-    }
-    .portfolio-meta {
-        font-size: 0.74rem;
-        font-weight: 700;
-        color: #38bdf8;
-        background: rgba(56, 189, 248, 0.11);
-        border: 1px solid rgba(56, 189, 248, 0.28);
-        border-radius: 999px;
-        padding: 0.16rem 0.6rem;
-        white-space: nowrap;
     }
 
     /* Karty */
@@ -538,119 +555,91 @@ render_html(
         color: #ffffff;
     }
 
-    /* Sekce Fundamentální analýza (AI) — modrý aktivní akcent bez výchozí červené */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 0.35rem;
-        background: #0f1625;
-        border: 1px solid #1f2d45;
-        border-radius: 12px;
-        padding: 0.25rem;
-        margin-bottom: 0.65rem;
+    /* Tmavomodrý Streamlit Selectbox + rozbalovací menu (agresivní přepis výchozí šedé) */
+    div[data-testid="stSelectbox"],
+    div[data-testid="stSelectbox"] > div,
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] {
+        background-color: transparent !important;
     }
-    .stTabs [data-baseweb="tab"] {
-        flex: 1 1 0;
-        justify-content: center;
-        background: transparent;
-        color: #94a3b8;
-        border-radius: 9px;
-        padding: 0.46rem 0.6rem;
-        font-size: 0.82rem;
-        font-weight: 700;
-        border: 1px solid transparent;
-        transition: all 0.15s ease;
-    }
-    .stTabs [data-baseweb="tab"]:hover {
-        color: #e2e8f0 !important;
-        background: rgba(56, 189, 248, 0.08) !important;
-    }
-    .stTabs [aria-selected="true"] {
-        background: #162238 !important;
-        color: #f8fafc !important;
-        border: 1px solid rgba(56, 189, 248, 0.45) !important;
-        border-bottom: 2px solid #38bdf8 !important;
-        box-shadow: 0 2px 10px rgba(56, 189, 248, 0.14) !important;
-    }
-    .stTabs [aria-selected="true"] p {
-        color: #f8fafc !important;
-    }
-    .stTabs [data-baseweb="tab-highlight"] {
-        background-color: #38bdf8 !important;
-        height: 2px !important;
-        display: none !important;
-    }
-    .stTabs [data-baseweb="tab-border"] {
-        display: none !important;
-    }
-
-    /* Tmavomodrý Streamlit Selectbox + dropdown menu (místo výchozí šedé) */
     div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
     div[data-baseweb="select"] > div {
-        background: linear-gradient(180deg, #141e32 0%, #101829 100%) !important;
-        border: 1px solid rgba(56, 189, 248, 0.42) !important;
+        background-color: #0f1c33 !important;
+        background-image: none !important;
+        border: 1px solid #2563eb !important;
         border-radius: 12px !important;
         color: #f8fafc !important;
-        min-height: 42px;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
-        transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        min-height: 44px !important;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25) !important;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
     }
-    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div > div,
-    div[data-baseweb="select"] > div > div {
-        background: transparent !important;
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div *,
+    div[data-baseweb="select"] > div * {
+        background-color: transparent !important;
+        color: #f8fafc !important;
     }
     div[data-testid="stSelectbox"] div[data-baseweb="select"] > div:hover,
     div[data-testid="stSelectbox"] div[data-baseweb="select"] > div:focus-within,
     div[data-baseweb="select"] > div:hover,
     div[data-baseweb="select"] > div:focus-within {
-        border-color: #38bdf8 !important;
-        box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.48), 0 4px 16px rgba(56, 189, 248, 0.16) !important;
+        background-color: #132440 !important;
+        border-color: #60a5fa !important;
+        box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.55), 0 4px 16px rgba(37, 99, 235, 0.22) !important;
     }
     div[data-testid="stSelectbox"] div[data-baseweb="select"] span,
     div[data-testid="stSelectbox"] div[data-baseweb="select"] input,
     div[data-baseweb="select"] span,
     div[data-baseweb="select"] input {
         color: #f8fafc !important;
-        font-weight: 600;
-        font-size: 0.88rem;
+        -webkit-text-fill-color: #f8fafc !important;
+        font-weight: 600 !important;
+        font-size: 0.88rem !important;
     }
     div[data-testid="stSelectbox"] div[data-baseweb="select"] svg,
     div[data-baseweb="select"] svg {
-        fill: #38bdf8 !important;
-        color: #38bdf8 !important;
+        fill: #60a5fa !important;
+        color: #60a5fa !important;
     }
     div[data-baseweb="popover"],
-    div[data-baseweb="menu"] {
-        background: #101829 !important;
-        border: 1px solid rgba(56, 189, 248, 0.42) !important;
-        border-radius: 12px !important;
-        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55) !important;
-        overflow: hidden;
-    }
     div[data-baseweb="popover"] > div,
+    div[data-baseweb="menu"],
     div[data-baseweb="popover"] ul[role="listbox"],
     ul[role="listbox"] {
-        background: #101829 !important;
-        color: #e2e8f0 !important;
-        padding: 0.25rem !important;
+        background-color: #0f1c33 !important;
+        background-image: none !important;
+        color: #f8fafc !important;
+    }
+    div[data-baseweb="popover"] {
+        border: 1px solid #2563eb !important;
+        border-radius: 12px !important;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.60) !important;
+        overflow: hidden !important;
+    }
+    ul[role="listbox"] {
+        padding: 0.28rem !important;
     }
     ul[role="listbox"] li[role="option"] {
-        background: transparent !important;
+        background-color: #0f1c33 !important;
         color: #e2e8f0 !important;
         border-radius: 8px !important;
         margin: 0.1rem 0 !important;
         font-size: 0.86rem !important;
         font-weight: 500 !important;
-        transition: background 0.12s ease, color 0.12s ease;
+        transition: background-color 0.12s ease, color 0.12s ease !important;
+    }
+    ul[role="listbox"] li[role="option"] * {
+        background-color: transparent !important;
+        color: inherit !important;
     }
     ul[role="listbox"] li[role="option"]:hover,
     ul[role="listbox"] li[role="option"]:focus {
-        background: rgba(56, 189, 248, 0.18) !important;
+        background-color: #172b4d !important;
         color: #ffffff !important;
     }
     ul[role="listbox"] li[role="option"][aria-selected="true"] {
-        background: rgba(56, 189, 248, 0.26) !important;
+        background-color: #1e3a5f !important;
         color: #ffffff !important;
         font-weight: 700 !important;
-        border-left: 3px solid #38bdf8 !important;
+        border-left: 3px solid #60a5fa !important;
     }
     .ai-meta-bar {
         display: flex;
@@ -885,12 +874,6 @@ def escape_st_markdown(text: str) -> str:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def cached_watchlist_hard_metrics() -> dict:
-    """Kešované stažení tvrdých metrik pro 19 firem (spouští se až po kliknutí na tlačítko)."""
-    return fetch_watchlist_hard_metrics(cache_ttl=0)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
 def cached_ticker_hard_metrics(ticker: str) -> dict:
     """Kešované stažení tvrdých metrik pro 1 akcii."""
     return fetch_ticker_hard_metrics(ticker, cache_ttl=0)
@@ -906,48 +889,6 @@ def cached_ticker_pead(ticker: str) -> dict:
 def cached_ticker_quarterly(ticker: str) -> dict:
     """Kešované stažení kvartální historie metrik (Tržby, marže, FCF)."""
     return fetch_quarterly_metrics_history(ticker, limit=6, cache_ttl=0)
-
-
-def render_upcoming_earnings_banner(metrics_map: dict) -> None:
-    """Zvýrazní firmy s Earnings do 14 dní (nebo zobrazí 3 nejbližší termíny)."""
-    soon, upcoming = get_upcoming_earnings_summary(metrics_map, within_days=14)
-    if soon:
-        chips = "".join(
-            f'<span class="ern-chip">🔴 {html_escape(m["ticker"])} ({html_escape(m["name"])}) — {html_escape(m["earnings_display"])}</span>'
-            for m in soon
-        )
-        render_html(
-            f"""
-            <div class="ern-alert-box">
-                <div class="ern-alert-title">📅 EARNINGS DO 14 DNÍ ({len(soon)})</div>
-                <div class="ern-chips">{chips}</div>
-            </div>
-            """
-        )
-    elif upcoming:
-        top3 = upcoming[:3]
-        chips = "".join(
-            f'<span class="ern-chip-neu">{html_escape(m["ticker"])} — {html_escape(m["earnings_display"])}</span>'
-            for m in top3
-        )
-        render_html(
-            f"""
-            <div class="ern-calm-box">
-                <div class="kpi-lbl" style="margin-bottom:0.35rem;">📅 Žádné Earnings do 14 dní • Nejbližší termíny</div>
-                <div class="ern-chips">{chips}</div>
-            </div>
-            """
-        )
-
-
-def render_watchlist_metrics_table(metrics_map: dict) -> None:
-    """Zobrazí srovnávací tabulku tvrdých metrik všech 19 firem."""
-    rows = build_watchlist_metrics_rows(metrics_map)
-    if not rows:
-        return
-    render_html('<div class="ai-subhead">Tvrdá fundamentální data (19 firem)</div>')
-    df = pd.DataFrame(rows)
-    st.dataframe(df, use_container_width=True, hide_index=True)
 
 
 def _html_safe_text(val: object) -> str:
@@ -1987,16 +1928,14 @@ else:
     )
 
 # ==============================================================================
-# 5.5 FUNDAMENTÁLNÍ ANALÝZA (YFINANCE TVRDÁ DATA + PEAD + ŽIVÉ RSS + GEMINI)
+# 4. FUNDAMENTÁLNÍ ANALÝZA (DETAILNÍ ROZBOR 1 AKCIE — YFINANCE + PEAD + RSS + AI)
 # ==============================================================================
 gemini_api_key = get_gemini_api_key()
-ai_meta = f"{len(WATCHLIST)} firem • YF + RSS" if gemini_api_key else "Čeká na klíč"
 
 render_html(
-    f"""
-    <div class="sec-head">
-        <div class="sec-title">Fundamentální analýza</div>
-        <div class="sec-meta">{ai_meta}</div>
+    """
+    <div class="section-center-head">
+        <div class="section-center-title">FUNDAMENTÁLNÍ ANALÝZA</div>
     </div>
     """
 )
@@ -2012,131 +1951,67 @@ if not gemini_api_key:
         """
     )
 else:
-    tab_radar, tab_detail = st.tabs(
-        [f"📡 Rychlý radar ({len(WATCHLIST)})", "🔎 Detailní fundament"]
+    held_for_ai = [s["ticker"] for s in live_stocks] if api_connected else []
+    selectable_options = build_selectable_tickers(held_for_ai)
+    option_labels = {t: lbl for t, lbl in selectable_options}
+    option_tickers = [t for t, _ in selectable_options]
+
+    selected_ticker = st.selectbox(
+        "Vyber akcii k detailnímu rozboru",
+        options=option_tickers,
+        format_func=lambda t: option_labels.get(t, t),
+        key="ai_detail_ticker_select",
+        label_visibility="collapsed",
     )
 
-    with tab_radar:
+    if st.button(
+        "🔎 Spustit detailní rozbor",
+        key="btn_run_detail_fund",
+        use_container_width=True,
+    ):
+        with st.spinner(f"Načítám tvrdá data, historii 6 Earnings (PEAD), kvartální výkazy a živé zprávy pro {selected_ticker}…"):
+            try:
+                t_metrics = cached_ticker_hard_metrics(selected_ticker)
+                t_pead = cached_ticker_pead(selected_ticker)
+                t_quarterly = cached_ticker_quarterly(selected_ticker)
+                detail_res = run_detailed_fundamental(
+                    gemini_api_key,
+                    selected_ticker,
+                    metrics=t_metrics,
+                    pead=t_pead,
+                    quarterly=t_quarterly,
+                )
+                cache_map = st.session_state.setdefault("ai_detail_results", {})
+                cache_map[selected_ticker] = detail_res
+                err_map = st.session_state.setdefault("ai_detail_errors", {})
+                err_map.pop(selected_ticker, None)
+            except Exception as exc:
+                err_map = st.session_state.setdefault("ai_detail_errors", {})
+                err_map[selected_ticker] = sanitize_err(str(exc))
+
+    detail_err = (st.session_state.get("ai_detail_errors") or {}).get(selected_ticker)
+    if detail_err:
+        st.error(detail_err)
+
+    saved_detail = (st.session_state.get("ai_detail_results") or {}).get(selected_ticker)
+    if saved_detail:
+        render_detail_hard_metrics_and_pead(
+            selected_ticker,
+            saved_detail.get("metrics"),
+            saved_detail.get("pead"),
+            saved_detail.get("quarterly"),
+        )
+        render_html('<div class="ai-subhead">Detailní fundamentální rozbor (Gemini)</div>')
+        render_ai_result(saved_detail)
+    elif not detail_err:
         render_html(
-            """
-            <div class="ai-hint">
-                Kalendář Earnings (upozornění do 14 dní), srovnávací tabulka tvrdých metrik (yfinance)
-                a živý RSS radar se semafory pro všech 19 firem. Bez technické analýzy a bez rad kup/prodej.
+            f"""
+            <div class="empty-box">
+                Vybraná akcie: <b>{html_escape(option_labels.get(selected_ticker, selected_ticker))}</b><br/>
+                Klikni na <b>Spustit detailní rozbor</b> pro tvrdé metriky, 6× PEAD historii, kvartální vývoj a živou analýzu.
             </div>
             """
         )
-        if st.button(
-            f"📡 Spustit rychlý radar ({len(WATCHLIST)} firem)",
-            key="btn_run_quick_radar",
-            use_container_width=True,
-        ):
-            with st.spinner("Načítám tvrdá data (yfinance), živé RSS zprávy a sestavuji radar pro 19 firem…"):
-                try:
-                    hard_metrics = cached_watchlist_hard_metrics()
-                    st.session_state["ai_watchlist_metrics"] = hard_metrics
-                    st.session_state["ai_quick_radar"] = run_quick_radar(
-                        gemini_api_key,
-                        metrics_map=hard_metrics,
-                    )
-                    st.session_state.pop("ai_quick_radar_err", None)
-                except Exception as exc:
-                    st.session_state["ai_quick_radar_err"] = sanitize_err(str(exc))
-
-        if st.session_state.get("ai_quick_radar_err"):
-            st.error(st.session_state["ai_quick_radar_err"])
-
-        saved_radar = st.session_state.get("ai_quick_radar")
-        saved_metrics_map = (
-            (saved_radar or {}).get("metrics_map")
-            or st.session_state.get("ai_watchlist_metrics")
-        )
-        if saved_metrics_map:
-            render_upcoming_earnings_banner(saved_metrics_map)
-            render_watchlist_metrics_table(saved_metrics_map)
-
-        if saved_radar:
-            render_html('<div class="ai-subhead">Živý RSS radar se semafory (Gemini)</div>')
-            render_ai_result(saved_radar)
-        elif not st.session_state.get("ai_quick_radar_err"):
-            render_html(
-                """
-                <div class="empty-box">
-                    Data z yfinance ani AI radar se nespouští při otevření stránky.<br/>
-                    Klikni na tlačítko výše pro tvrdé metriky, kalendář earnings a přehled všech 19 firem.
-                </div>
-                """
-            )
-
-    with tab_detail:
-        render_html(
-            """
-            <div class="ai-hint">
-                Tvrdé metriky (yfinance), historie posledních 6 Earnings vs. reálná reakce ceny (PEAD + průměrný skok v Den +1)
-                a hloubkový RSS rozbor jedné vybrané akcie (u SPCX a ANT včetně lockup expirací a ředění).
-            </div>
-            """
-        )
-        held_for_ai = [s["ticker"] for s in live_stocks] if api_connected else []
-        selectable_options = build_selectable_tickers(held_for_ai)
-        option_labels = {t: lbl for t, lbl in selectable_options}
-        option_tickers = [t for t, _ in selectable_options]
-
-        selected_ticker = st.selectbox(
-            "Vyber akcii k detailnímu rozboru",
-            options=option_tickers,
-            format_func=lambda t: option_labels.get(t, t),
-            key="ai_detail_ticker_select",
-            label_visibility="collapsed",
-        )
-
-        if st.button(
-            "🔎 Spustit detailní rozbor",
-            key="btn_run_detail_fund",
-            use_container_width=True,
-        ):
-            with st.spinner(f"Načítám tvrdá data, historii 6 Earnings (PEAD), kvartální výkazy a živé zprávy pro {selected_ticker}…"):
-                try:
-                    t_metrics = cached_ticker_hard_metrics(selected_ticker)
-                    t_pead = cached_ticker_pead(selected_ticker)
-                    t_quarterly = cached_ticker_quarterly(selected_ticker)
-                    detail_res = run_detailed_fundamental(
-                        gemini_api_key,
-                        selected_ticker,
-                        metrics=t_metrics,
-                        pead=t_pead,
-                        quarterly=t_quarterly,
-                    )
-                    cache_map = st.session_state.setdefault("ai_detail_results", {})
-                    cache_map[selected_ticker] = detail_res
-                    err_map = st.session_state.setdefault("ai_detail_errors", {})
-                    err_map.pop(selected_ticker, None)
-                except Exception as exc:
-                    err_map = st.session_state.setdefault("ai_detail_errors", {})
-                    err_map[selected_ticker] = sanitize_err(str(exc))
-
-        detail_err = (st.session_state.get("ai_detail_errors") or {}).get(selected_ticker)
-        if detail_err:
-            st.error(detail_err)
-
-        saved_detail = (st.session_state.get("ai_detail_results") or {}).get(selected_ticker)
-        if saved_detail:
-            render_detail_hard_metrics_and_pead(
-                selected_ticker,
-                saved_detail.get("metrics"),
-                saved_detail.get("pead"),
-                saved_detail.get("quarterly"),
-            )
-            render_html('<div class="ai-subhead">Detailní fundamentální rozbor (Gemini)</div>')
-            render_ai_result(saved_detail)
-        elif not detail_err:
-            render_html(
-                f"""
-                <div class="empty-box">
-                    Vybraná akcie: <b>{html_escape(option_labels.get(selected_ticker, selected_ticker))}</b><br/>
-                    Klikni na <b>Spustit detailní rozbor</b> pro tvrdé metriky, 6× PEAD historii a živou analýzu.
-                </div>
-                """
-            )
 
 # ==============================================================================
 # 6. TRADING PNL — UZAVŘENÉ POZICE (ODDĚLENĚ OD CELKOVÉHO PORTFOLIA)
