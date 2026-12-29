@@ -534,12 +534,248 @@ def _empty_metric_record(ticker: str, *, is_private: bool = False) -> dict[str, 
     }
 
 
+CORE_HARD_METRIC_KEYS: tuple[str, ...] = (
+    "forward_pe",
+    "trailing_pe",
+    "revenue_growth_yoy",
+    "gross_margin",
+    "operating_margin",
+    "free_cash_flow",
+)
+
+
+def count_populated_hard_metrics(metrics: dict[str, Any] | None) -> int:
+    """Spočítá počet naplněných klíčových tvrdých metrik včetně hotovosti/dluhu."""
+    if not isinstance(metrics, dict):
+        return 0
+    keys = CORE_HARD_METRIC_KEYS + ("total_cash", "total_debt")
+    return sum(1 for k in keys if _safe_num(metrics.get(k)) is not None)
+
+
+def has_core_hard_metrics(metrics: dict[str, Any] | None) -> bool:
+    """Vrátí True, pokud záznam obsahuje reálná tvrdá data (nebo jde o neveřejnou firmu)."""
+    if not isinstance(metrics, dict):
+        return False
+    if metrics.get("is_private"):
+        return True
+    return any(_safe_num(metrics.get(k)) is not None for k in CORE_HARD_METRIC_KEYS)
+
+
+def is_hard_metrics_complete(metrics: dict[str, Any] | None) -> bool:
+    """Vrátí True, pokud je záznam dostatečně úplný pro dlouhé kešování (neveřejná firma nebo >= 3 klíčové metriky)."""
+    if not isinstance(metrics, dict):
+        return False
+    if metrics.get("is_private"):
+        return True
+    core_count = sum(1 for k in CORE_HARD_METRIC_KEYS if _safe_num(metrics.get(k)) is not None)
+    return core_count >= 3
+
+
+def _fetch_ticker_info_with_retry(yf_ticker: Any, retry_delay: float = 0.8) -> dict[str, Any]:
+    """Stáhne ticker.info s 1 opakovaným pokusem po krátké pauze při prázdném slovníku nebo chybě."""
+    last_info: dict[str, Any] = {}
+    for attempt in range(2):
+        try:
+            raw_info = yf_ticker.info
+            if isinstance(raw_info, dict):
+                last_info = raw_info
+                if any(v is not None for v in raw_info.values()):
+                    return raw_info
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(retry_delay)
+    return last_info
+
+
+def _fast_info_num(fi: Any, *keys: str) -> float | None:
+    if fi is None:
+        return None
+    for k in keys:
+        val: Any = None
+        try:
+            val = fi.get(k) if hasattr(fi, "get") else getattr(fi, k, None)
+        except Exception:
+            try:
+                val = fi[k]
+            except Exception:
+                val = None
+        num = _safe_num(val)
+        if num is not None:
+            return num
+    return None
+
+
+def _get_first_nonempty_df(yf_ticker: Any, attr_names: tuple[str, ...]) -> pd.DataFrame | None:
+    for attr in attr_names:
+        try:
+            df = getattr(yf_ticker, attr, None)
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                return df
+        except Exception:
+            continue
+    return None
+
+
+def _sorted_statement_cols(df: pd.DataFrame | None) -> list[tuple[date, Any]]:
+    """Vrátí sloupce finančního výkazu seřazené od nejnovějšího data k nejstaršímu."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return []
+    dated_cols: list[tuple[date, Any]] = []
+    seen_dates: set[date] = set()
+    for col in df.columns:
+        d = _to_naive_date(col)
+        if d is not None and d not in seen_dates:
+            seen_dates.add(d)
+            dated_cols.append((d, col))
+    dated_cols.sort(key=lambda item: item[0], reverse=True)
+    return dated_cols
+
+
+def _extract_stmt_fcf(cf_df: pd.DataFrame | None, col: Any) -> float | None:
+    """Vytáhne Free Cash Flow pro 1 sloupec cashflow výkazu (příp. OCF - abs(CapEx))."""
+    fcf = _lookup_stmt_row_value(cf_df, col, ("free cash flow",))
+    if fcf is not None:
+        return fcf
+    ocf = _lookup_stmt_row_value(
+        cf_df,
+        col,
+        (
+            "operating cash flow",
+            "cash flow from continuing operating activities",
+            "total cash from operating activities",
+        ),
+    )
+    capex = _lookup_stmt_row_value(
+        cf_df,
+        col,
+        (
+            "capital expenditure",
+            "capital expenditures",
+            "purchase of ppe",
+            "capital expenditure reported",
+        ),
+    )
+    if ocf is not None and capex is not None:
+        return ocf - abs(capex)
+    return None
+
+
+def _compute_ttm_or_latest_margin_pct(
+    inc_df: pd.DataFrame | None,
+    dated_cols: list[tuple[date, Any]],
+    numerator_candidates: tuple[str, ...],
+    revenue_candidates: tuple[str, ...],
+) -> float | None:
+    """Spočítá marži ze součtu posledních 4 kvartálů (TTM); při menším počtu použije nejnovější dostupný."""
+    pairs: list[tuple[float, float]] = []
+    for _, col in dated_cols:
+        num_val = _lookup_stmt_row_value(inc_df, col, numerator_candidates)
+        rev_val = _lookup_stmt_row_value(inc_df, col, revenue_candidates)
+        if num_val is not None and rev_val is not None:
+            pairs.append((num_val, rev_val))
+
+    if len(pairs) >= 4:
+        num_sum = sum(p[0] for p in pairs[:4])
+        rev_sum = sum(p[1] for p in pairs[:4])
+        if rev_sum > 1e-6:
+            return (num_sum / rev_sum) * 100.0
+    if pairs:
+        num_latest, rev_latest = pairs[0]
+        if rev_latest > 1e-6:
+            return (num_latest / rev_latest) * 100.0
+    return None
+
+
+def _extract_forward_eps_from_estimates(yf_ticker: Any) -> float | None:
+    """Vytáhne průměrný odhad EPS pro příští fiskální rok (+1y, příp. 0y) z ticker.earnings_estimate."""
+    df = _get_first_nonempty_df(yf_ticker, ("earnings_estimate",))
+    if df is None:
+        return None
+    try:
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        avg_col = None
+        for cand in ("avg", "mean", "average", "estimate", "eps estimate", "epsestimate"):
+            if cand in col_map:
+                avg_col = col_map[cand]
+                break
+        if avg_col is None:
+            return None
+
+        idx_map = {str(idx).strip().lower(): idx for idx in df.index}
+        for period_key in ("+1y", "1y", "next year", "nextyear", "0y", "current year"):
+            real_idx = idx_map.get(period_key)
+            if real_idx is not None:
+                val = df.loc[real_idx, avg_col]
+                if isinstance(val, pd.Series):
+                    val = val.dropna().iloc[0] if not val.dropna().empty else None
+                num = _safe_num(val)
+                if num is not None and num > 1e-6:
+                    return num
+
+        period_col = col_map.get("period")
+        if period_col is not None:
+            period_ser = df[period_col].astype(str).str.strip().str.lower()
+            for period_key in ("+1y", "1y", "next year", "nextyear", "0y", "current year"):
+                matched = df.loc[period_ser == period_key, avg_col]
+                if not matched.empty:
+                    num = _safe_num(matched.iloc[0])
+                    if num is not None and num > 1e-6:
+                        return num
+    except Exception:
+        return None
+    return None
+
+
+def _extract_balance_sheet_cash_debt(
+    bs_df: pd.DataFrame | None,
+    dated_cols: list[tuple[date, Any]],
+) -> tuple[float | None, float | None]:
+    """Vytáhne hotovost a celkový dluh z nejnovějšího dostupného sloupce rozvahy."""
+    if bs_df is None or not dated_cols:
+        return None, None
+    cash_val: float | None = None
+    debt_val: float | None = None
+
+    for _, col in dated_cols[:2]:
+        if cash_val is None:
+            cash_val = _lookup_stmt_row_value(
+                bs_df,
+                col,
+                (
+                    "cash cash equivalents and short term investments",
+                    "cash and cash equivalents",
+                    "cash financial",
+                    "cash equivalents",
+                ),
+            )
+        if debt_val is None:
+            debt_val = _lookup_stmt_row_value(bs_df, col, ("total debt",))
+            if debt_val is None:
+                lt_debt = _lookup_stmt_row_value(
+                    bs_df,
+                    col,
+                    ("long term debt", "long term debt and capital lease obligation"),
+                )
+                st_debt = _lookup_stmt_row_value(
+                    bs_df,
+                    col,
+                    ("current debt", "current debt and capital lease obligation", "short term debt"),
+                )
+                if lt_debt is not None or st_debt is not None:
+                    debt_val = (lt_debt or 0.0) + (st_debt or 0.0)
+        if cash_val is not None and debt_val is not None:
+            break
+
+    return cash_val, debt_val
+
+
 def fetch_ticker_hard_metrics(
     ticker: str,
     *,
     cache_ttl: int = DEFAULT_YF_CACHE_TTL,
 ) -> dict[str, Any]:
-    """Stáhne tvrdé fundamentální metriky a nejbližší earnings pro 1 akcii přes yfinance."""
+    """Stáhne tvrdé fundamentální metriky a nejbližší earnings pro 1 akcii přes yfinance (včetně fallbacků)."""
     norm = normalize_stock_ticker(ticker)
     if not norm:
         return _empty_metric_record(ticker)
@@ -551,7 +787,7 @@ def fetch_ticker_hard_metrics(
     if cache_ttl > 0:
         with _YF_CACHE_LOCK:
             cached = _YF_METRICS_CACHE.get(norm)
-            if cached and (now_ts - cached[0]) < cache_ttl:
+            if cached and (now_ts - cached[0]) < cache_ttl and has_core_hard_metrics(cached[1]):
                 return dict(cached[1])
 
     rec = _empty_metric_record(norm, is_private=False)
@@ -566,30 +802,30 @@ def fetch_ticker_hard_metrics(
     today = _today_us_date()
     try:
         t = yf.Ticker(yahoo_sym)
-        info: dict[str, Any] = {}
-        try:
-            raw_info = t.info
-            if isinstance(raw_info, dict):
-                info = raw_info
-        except Exception:
-            info = {}
+        info = _fetch_ticker_info_with_retry(t, retry_delay=0.8)
 
         price = _safe_num(info.get("currentPrice")) or _safe_num(info.get("regularMarketPrice"))
         high_52w = _safe_num(info.get("fiftyTwoWeekHigh"))
+        market_cap = _safe_num(info.get("marketCap"))
+        shares_out = _safe_num(info.get("sharesOutstanding"))
 
-        # Rychlý fallback z fast_info, pokud info nevrátilo cenu nebo 52T High
-        if price is None or high_52w is None:
+        # Rychlý fallback z fast_info, pokud info nevrátilo cenu, 52T High nebo Market Cap
+        if price is None or high_52w is None or market_cap is None:
             try:
                 fi = t.fast_info
                 if fi is not None:
                     if price is None:
-                        price = _safe_num(fi.get("last_price") if hasattr(fi, "get") else getattr(fi, "last_price", None))
+                        price = _fast_info_num(fi, "last_price", "lastPrice", "regular_market_price")
                     if high_52w is None:
-                        high_52w = _safe_num(fi.get("year_high") if hasattr(fi, "get") else getattr(fi, "year_high", None))
+                        high_52w = _fast_info_num(fi, "year_high", "yearHigh")
+                    if market_cap is None:
+                        market_cap = _fast_info_num(fi, "market_cap", "marketCap")
+                    if shares_out is None:
+                        shares_out = _fast_info_num(fi, "shares")
             except Exception:
                 pass
 
-        # Finální fallback z 1Y historie
+        # Finální fallback ceny / 52T High z 1Y historie
         if price is None or high_52w is None:
             try:
                 h1y = t.history(period="1y", interval="1d", auto_adjust=False)
@@ -607,6 +843,9 @@ def fetch_ticker_hard_metrics(
             except Exception:
                 pass
 
+        if market_cap is None and price is not None and price > 0 and shares_out is not None and shares_out > 0:
+            market_cap = price * shares_out
+
         pct_from_high = None
         if price is not None and high_52w is not None and high_52w > 0:
             pct_from_high = ((price - high_52w) / high_52w) * 100.0
@@ -618,6 +857,208 @@ def fetch_ticker_hard_metrics(
         gross_m = _safe_num(info.get("grossMargins"))
         oper_m = _safe_num(info.get("operatingMargins"))
 
+        forward_pe_raw = _safe_num(info.get("forwardPE"))
+        forward_pe = forward_pe_raw if (forward_pe_raw is not None and forward_pe_raw > 0) else None
+        trailing_pe_raw = _safe_num(info.get("trailingPE"))
+        trailing_pe = trailing_pe_raw if (trailing_pe_raw is not None and trailing_pe_raw > 0) else None
+
+        revenue_growth_yoy = (rev_g * 100.0) if rev_g is not None else None
+        gross_margin = (gross_m * 100.0) if gross_m is not None else None
+        operating_margin = (oper_m * 100.0) if oper_m is not None else None
+        free_cash_flow = _safe_num(info.get("freeCashflow"))
+        total_cash = _safe_num(info.get("totalCash"))
+        total_debt = _safe_num(info.get("totalDebt"))
+
+        # --- AUTOMATICKÝ FALLBACK Z FINANČNÍCH VÝKAZŮ A ODHADŮ (PŘI HTTP 429 NA ticker.info) ---
+        rev_candidates = ("total revenue", "operating revenue", "revenue")
+        gp_candidates = ("gross profit",)
+        op_candidates = (
+            "operating income",
+            "total operating income as reported",
+            "operating income as reported",
+            "ebit",
+        )
+        ni_candidates = (
+            "net income",
+            "net income common stockholders",
+            "net income continuous operations",
+            "net income including noncontrolling interests",
+        )
+
+        # 1) Výsledovka (quarterly_income_stmt + příp. roční income_stmt): YoY tržby, marže, Trailing P/E
+        if (
+            revenue_growth_yoy is None
+            or gross_margin is None
+            or operating_margin is None
+            or trailing_pe is None
+        ):
+            q_inc_df = _get_first_nonempty_df(t, ("quarterly_income_stmt", "quarterly_financials"))
+            q_inc_cols = _sorted_statement_cols(q_inc_df)
+
+            if q_inc_df is not None and q_inc_cols:
+                # Růst tržeb YoY z kvartální výsledovky (poslední kvartál vs. stejný kvartál před rokem)
+                if revenue_growth_yoy is None:
+                    q_revs: list[tuple[date, float]] = []
+                    for d_col, col in q_inc_cols:
+                        rv = _lookup_stmt_row_value(q_inc_df, col, rev_candidates)
+                        if rv is not None:
+                            q_revs.append((d_col, rv))
+                    if len(q_revs) >= 2:
+                        d0, rev0 = q_revs[0]
+                        prev_yoy_rev: float | None = None
+                        if len(q_revs) >= 5 and 280 <= (d0 - q_revs[4][0]).days <= 450:
+                            prev_yoy_rev = q_revs[4][1]
+                        else:
+                            best_diff = 9999
+                            for dk, rvk in q_revs[1:]:
+                                gap_days = (d0 - dk).days
+                                if 300 <= gap_days <= 430:
+                                    diff = abs(gap_days - 365)
+                                    if diff < best_diff:
+                                        best_diff = diff
+                                        prev_yoy_rev = rvk
+                            if prev_yoy_rev is None and len(q_revs) >= 5 and d0 > q_revs[4][0]:
+                                prev_yoy_rev = q_revs[4][1]
+                        if prev_yoy_rev is not None and prev_yoy_rev > 1e-6:
+                            revenue_growth_yoy = ((rev0 - prev_yoy_rev) / prev_yoy_rev) * 100.0
+
+                # Hrubá a provozní marže (TTM součet posledních 4 kvartálů, příp. nejnovější dostupný)
+                if gross_margin is None:
+                    gross_margin = _compute_ttm_or_latest_margin_pct(
+                        q_inc_df, q_inc_cols, gp_candidates, rev_candidates
+                    )
+                if operating_margin is None:
+                    operating_margin = _compute_ttm_or_latest_margin_pct(
+                        q_inc_df, q_inc_cols, op_candidates, rev_candidates
+                    )
+
+                # Trailing P/E: cena / TTM Diluted EPS, případně Market Cap / TTM Net Income
+                if trailing_pe is None and price is not None and price > 0:
+                    diluted_eps_vals: list[float] = []
+                    for _, col in q_inc_cols:
+                        ev = _lookup_stmt_row_value(q_inc_df, col, ("diluted eps",))
+                        if ev is not None:
+                            diluted_eps_vals.append(ev)
+                    if len(diluted_eps_vals) < 4:
+                        basic_eps_vals: list[float] = []
+                        for _, col in q_inc_cols:
+                            ev = _lookup_stmt_row_value(q_inc_df, col, ("basic eps",))
+                            if ev is not None:
+                                basic_eps_vals.append(ev)
+                        if len(basic_eps_vals) >= 4:
+                            diluted_eps_vals = basic_eps_vals
+                    if len(diluted_eps_vals) >= 4:
+                        ttm_eps = sum(diluted_eps_vals[:4])
+                        if ttm_eps > 1e-6:
+                            trailing_pe = price / ttm_eps
+
+                if trailing_pe is None and market_cap is not None and market_cap > 0:
+                    ni_vals: list[float] = []
+                    for _, col in q_inc_cols:
+                        nv = _lookup_stmt_row_value(q_inc_df, col, ni_candidates)
+                        if nv is not None:
+                            ni_vals.append(nv)
+                    if len(ni_vals) >= 4:
+                        ttm_ni = sum(ni_vals[:4])
+                        if ttm_ni > 1e-6:
+                            trailing_pe = market_cap / ttm_ni
+
+            # Roční income_stmt fallback (např. pokud má quarterly_income_stmt jen 4 sloupce bez i+4)
+            if (
+                revenue_growth_yoy is None
+                or gross_margin is None
+                or operating_margin is None
+                or trailing_pe is None
+            ):
+                a_inc_df = _get_first_nonempty_df(t, ("income_stmt", "financials"))
+                a_inc_cols = _sorted_statement_cols(a_inc_df)
+                if a_inc_df is not None and a_inc_cols:
+                    if revenue_growth_yoy is None:
+                        a_revs: list[float] = []
+                        for _, col in a_inc_cols:
+                            rv = _lookup_stmt_row_value(a_inc_df, col, rev_candidates)
+                            if rv is not None:
+                                a_revs.append(rv)
+                        if len(a_revs) >= 2 and a_revs[1] > 1e-6:
+                            revenue_growth_yoy = ((a_revs[0] - a_revs[1]) / a_revs[1]) * 100.0
+
+                    if gross_margin is None:
+                        for _, col in a_inc_cols[:2]:
+                            gp = _lookup_stmt_row_value(a_inc_df, col, gp_candidates)
+                            rv = _lookup_stmt_row_value(a_inc_df, col, rev_candidates)
+                            if gp is not None and rv is not None and rv > 1e-6:
+                                gross_margin = (gp / rv) * 100.0
+                                break
+
+                    if operating_margin is None:
+                        for _, col in a_inc_cols[:2]:
+                            op = _lookup_stmt_row_value(a_inc_df, col, op_candidates)
+                            rv = _lookup_stmt_row_value(a_inc_df, col, rev_candidates)
+                            if op is not None and rv is not None and rv > 1e-6:
+                                operating_margin = (op / rv) * 100.0
+                                break
+
+                    if trailing_pe is None and price is not None and price > 0:
+                        for _, col in a_inc_cols[:1]:
+                            ann_eps = _lookup_stmt_row_value(a_inc_df, col, ("diluted eps", "basic eps"))
+                            if ann_eps is not None and ann_eps > 1e-6:
+                                trailing_pe = price / ann_eps
+                                break
+
+                    if trailing_pe is None and market_cap is not None and market_cap > 0:
+                        for _, col in a_inc_cols[:1]:
+                            ann_ni = _lookup_stmt_row_value(a_inc_df, col, ni_candidates)
+                            if ann_ni is not None and ann_ni > 1e-6:
+                                trailing_pe = market_cap / ann_ni
+                                break
+
+        # 2) Free Cash Flow (TTM) z quarterly_cashflow (příp. roční cashflow)
+        if free_cash_flow is None:
+            q_cf_df = _get_first_nonempty_df(t, ("quarterly_cashflow", "quarterly_cash_flow"))
+            q_cf_cols = _sorted_statement_cols(q_cf_df)
+            q_fcf_vals: list[float] = []
+            for _, col in q_cf_cols:
+                fv = _extract_stmt_fcf(q_cf_df, col)
+                if fv is not None:
+                    q_fcf_vals.append(fv)
+            if len(q_fcf_vals) >= 4:
+                free_cash_flow = sum(q_fcf_vals[:4])
+            else:
+                a_cf_df = _get_first_nonempty_df(t, ("cashflow", "cash_flow"))
+                a_cf_cols = _sorted_statement_cols(a_cf_df)
+                for _, col in a_cf_cols[:2]:
+                    fv = _extract_stmt_fcf(a_cf_df, col)
+                    if fv is not None:
+                        free_cash_flow = fv
+                        break
+                if free_cash_flow is None and q_fcf_vals:
+                    free_cash_flow = sum(q_fcf_vals)
+
+        # 3) Hotovost / Dluh z quarterly_balance_sheet (příp. roční balance_sheet)
+        if total_cash is None or total_debt is None:
+            q_bs_df = _get_first_nonempty_df(t, ("quarterly_balance_sheet", "quarterly_balancesheet"))
+            q_bs_cols = _sorted_statement_cols(q_bs_df)
+            bs_cash, bs_debt = _extract_balance_sheet_cash_debt(q_bs_df, q_bs_cols)
+            if total_cash is None and bs_cash is not None:
+                total_cash = bs_cash
+            if total_debt is None and bs_debt is not None:
+                total_debt = bs_debt
+
+            if total_cash is None or total_debt is None:
+                a_bs_df = _get_first_nonempty_df(t, ("balance_sheet", "balancesheet"))
+                a_bs_cols = _sorted_statement_cols(a_bs_df)
+                abs_cash, abs_debt = _extract_balance_sheet_cash_debt(a_bs_df, a_bs_cols)
+                if total_cash is None and abs_cash is not None:
+                    total_cash = abs_cash
+                if total_debt is None and abs_debt is not None:
+                    total_debt = abs_debt
+
+        # 4) Forward P/E z ticker.earnings_estimate (cena / průměrný odhad EPS pro příští fiskální rok)
+        if forward_pe is None and price is not None and price > 0:
+            fwd_eps = _extract_forward_eps_from_estimates(t)
+            if fwd_eps is not None and fwd_eps > 1e-6:
+                forward_pe = price / fwd_eps
+
         rec.update(
             {
                 "price": price,
@@ -626,21 +1067,21 @@ def fetch_ticker_hard_metrics(
                 "next_earnings_date": next_ern,
                 "days_to_earnings": days_to_ern,
                 "earnings_display": ern_disp,
-                "forward_pe": _safe_num(info.get("forwardPE")),
-                "trailing_pe": _safe_num(info.get("trailingPE")),
-                "revenue_growth_yoy": (rev_g * 100.0) if rev_g is not None else None,
-                "gross_margin": (gross_m * 100.0) if gross_m is not None else None,
-                "operating_margin": (oper_m * 100.0) if oper_m is not None else None,
-                "free_cash_flow": _safe_num(info.get("freeCashflow")),
-                "total_cash": _safe_num(info.get("totalCash")),
-                "total_debt": _safe_num(info.get("totalDebt")),
+                "forward_pe": _safe_num(forward_pe),
+                "trailing_pe": _safe_num(trailing_pe),
+                "revenue_growth_yoy": _safe_num(revenue_growth_yoy),
+                "gross_margin": _safe_num(gross_margin),
+                "operating_margin": _safe_num(operating_margin),
+                "free_cash_flow": _safe_num(free_cash_flow),
+                "total_cash": _safe_num(total_cash),
+                "total_debt": _safe_num(total_debt),
                 "fetched_at": datetime.now(timezone.utc),
             }
         )
     except Exception:
         pass
 
-    if cache_ttl > 0:
+    if cache_ttl > 0 and has_core_hard_metrics(rec):
         with _YF_CACHE_LOCK:
             _YF_METRICS_CACHE[norm] = (now_ts, dict(rec))
 
@@ -1047,7 +1488,7 @@ def fetch_earnings_pead_history(
             "avg_abs_day1_display": avg_disp,
             "note": "" if rows else "Historie proběhlých earnings nebyla u tohoto tickeru dostupná.",
         }
-        if cache_ttl > 0:
+        if cache_ttl > 0 and rows:
             with _YF_CACHE_LOCK:
                 _YF_PEAD_CACHE[norm] = (now_ts, dict(out))
         return out
@@ -1320,7 +1761,7 @@ def fetch_quarterly_metrics_history(
             "rows": selected,
             "note": "" if selected else "Čtvrtletní výkazy neobsahují dostatek dat.",
         }
-        if cache_ttl > 0:
+        if cache_ttl > 0 and selected:
             with _YF_CACHE_LOCK:
                 _YF_QUARTERLY_CACHE[norm] = (now_ts, dict(out))
         return out

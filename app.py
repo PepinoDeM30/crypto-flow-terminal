@@ -5,6 +5,7 @@ import hmac
 from html import escape as html_escape
 import os
 import re
+import time
 from urllib.parse import urlencode
 import pandas as pd
 import plotly.graph_objects as go
@@ -14,6 +15,7 @@ import streamlit as st
 from fundamental_agent import (
     WATCHLIST,
     build_selectable_tickers,
+    count_populated_hard_metrics,
     fetch_earnings_pead_history,
     fetch_quarterly_metrics_history,
     fetch_ticker_hard_metrics,
@@ -21,6 +23,8 @@ from fundamental_agent import (
     fmt_pct_cs,
     fmt_pe_cs,
     fmt_usd_billions_cs,
+    has_core_hard_metrics,
+    is_hard_metrics_complete,
     is_private_ticker,
     run_detailed_fundamental,
 )
@@ -885,22 +889,92 @@ def escape_st_markdown(text: str) -> str:
     return re.sub(r"(?<!\\)\$", r"\\$", text or "")
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+YF_SESSION_CACHE_TTL = 3600
+
+
 def cached_ticker_hard_metrics(ticker: str) -> dict:
-    """Kešované stažení tvrdých metrik pro 1 akcii."""
-    return fetch_ticker_hard_metrics(ticker, cache_ttl=0)
+    """Kešované stažení tvrdých metrik v session_state (nikdy nekešuje prázdné/neúplné výsledky)."""
+    norm = str(ticker or "").strip().upper()
+    cache_bucket = st.session_state.setdefault("_yf_hard_metrics_cache", {})
+    now_ts = time.time()
+
+    prev_valid: dict | None = None
+    entry = cache_bucket.get(norm)
+    if isinstance(entry, tuple) and len(entry) == 2:
+        saved_ts, saved_data = entry
+        if (now_ts - saved_ts) < YF_SESSION_CACHE_TTL and isinstance(saved_data, dict):
+            if is_hard_metrics_complete(saved_data):
+                return dict(saved_data)
+            if has_core_hard_metrics(saved_data):
+                prev_valid = dict(saved_data)
+        # Neúplný nebo expirovaný záznam smaž a zkus stažení znovu
+        cache_bucket.pop(norm, None)
+
+    fresh = fetch_ticker_hard_metrics(ticker, cache_ttl=0)
+    result = dict(fresh) if isinstance(fresh, dict) else {}
+
+    # Pokud z dřívějška máme částečná data v TTL a nový pokus vrátil méně metrik, doplň chybějící
+    if prev_valid is not None and not result.get("is_private"):
+        for k, v in prev_valid.items():
+            if k == "fetched_at" or v is None:
+                continue
+            cur = result.get(k)
+            if cur is None or (k == "earnings_display" and cur == "—" and v != "—"):
+                result[k] = v
+        if count_populated_hard_metrics(prev_valid) > count_populated_hard_metrics(result):
+            result = prev_valid
+
+    # Ulož do keše pouze tehdy, když se načetla reálná data (nebo jde o neveřejnou firmu)
+    if has_core_hard_metrics(result):
+        cache_bucket[norm] = (now_ts, dict(result))
+
+    return result
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def cached_ticker_pead(ticker: str) -> dict:
-    """Kešované stažení historie posledních 6 Earnings + reakcí ceny (PEAD)."""
-    return fetch_earnings_pead_history(ticker, limit=6, cache_ttl=0)
+    """Kešované stažení historie posledních 6 Earnings (PEAD) v session_state bez kešování prázdných chyb."""
+    norm = str(ticker or "").strip().upper()
+    cache_bucket = st.session_state.setdefault("_yf_pead_cache", {})
+    now_ts = time.time()
+
+    entry = cache_bucket.get(norm)
+    if isinstance(entry, tuple) and len(entry) == 2:
+        saved_ts, saved_data = entry
+        if (
+            (now_ts - saved_ts) < YF_SESSION_CACHE_TTL
+            and isinstance(saved_data, dict)
+            and (saved_data.get("is_private") or bool(saved_data.get("rows")))
+        ):
+            return dict(saved_data)
+        cache_bucket.pop(norm, None)
+
+    fresh = fetch_earnings_pead_history(ticker, limit=6, cache_ttl=0)
+    if isinstance(fresh, dict) and (fresh.get("is_private") or bool(fresh.get("rows"))):
+        cache_bucket[norm] = (now_ts, dict(fresh))
+    return fresh
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def cached_ticker_quarterly(ticker: str) -> dict:
-    """Kešované stažení kvartální historie metrik (Tržby, marže, FCF)."""
-    return fetch_quarterly_metrics_history(ticker, limit=6, cache_ttl=0)
+    """Kešované stažení kvartální historie metrik v session_state bez kešování prázdných chyb."""
+    norm = str(ticker or "").strip().upper()
+    cache_bucket = st.session_state.setdefault("_yf_quarterly_cache", {})
+    now_ts = time.time()
+
+    entry = cache_bucket.get(norm)
+    if isinstance(entry, tuple) and len(entry) == 2:
+        saved_ts, saved_data = entry
+        if (
+            (now_ts - saved_ts) < YF_SESSION_CACHE_TTL
+            and isinstance(saved_data, dict)
+            and (saved_data.get("is_private") or bool(saved_data.get("rows")))
+        ):
+            return dict(saved_data)
+        cache_bucket.pop(norm, None)
+
+    fresh = fetch_quarterly_metrics_history(ticker, limit=6, cache_ttl=0)
+    if isinstance(fresh, dict) and (fresh.get("is_private") or bool(fresh.get("rows"))):
+        cache_bucket[norm] = (now_ts, dict(fresh))
+    return fresh
 
 
 def _html_safe_text(val: object) -> str:
@@ -1732,6 +1806,8 @@ render_html(
 
 if st.button("🔄 Obnovit živé ceny", use_container_width=True):
     st.cache_data.clear()
+    for _cache_key in ("_yf_hard_metrics_cache", "_yf_pead_cache", "_yf_quarterly_cache"):
+        st.session_state.pop(_cache_key, None)
     st.rerun()
 
 # ==============================================================================
