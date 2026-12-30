@@ -1,16 +1,14 @@
-"""Chytré událostní alerty na Telegram (GitHub Actions — tichý režim).
+"""Tvrdé burzovní alerty na Telegram (GitHub Actions — tichý režim, pouze yfinance).
 
-Neposílá každodenní obecné přehledy ani makro shrnutí.
-Odesílá zprávu POUZE pokud u některé z 19 sledovaných firem nastane alespoň 1 ze 3 spouštěčů:
+Neposílá žádné RSS zprávy, makro přehledy ani AI/Gemini shrnutí.
+Odesílá zprávu POUZE pokud u některé z 19 sledovaných firem nastane alespoň 1 ze 2 tvrdých spouštěčů:
   1. 📅 EARNINGS ALERT — přesně za 7 dní (s ošetřením víkendu) nebo za 1 obchodní den (+ průměrný skok Den +1)
   2. ⚡ SILNÝ DENNÍ POHYB — poslední uzavřený Daily Close >= +5,0 % (🟢) nebo <= -5,0 % (🔴) + relativní objem
-  3. 🚨 ZÁSADNÍ ZPRÁVA — přísně vyfiltrovaná cenotvorná korporátní událost z RSS za posledních 24 hodin
 
-Pokud se nespustí žádný alert (a není zapnutý FORCE_TEST), script zaloguje
+Pokud se nespustí žádný alert (a není zapnutý FORCE_TEST), skript zaloguje
 'Žádný alert — Telegram zůstává tichý' a na Telegram nic neposílá.
 
 Všechny klíče se čtou výhradně z proměnných prostředí (os.environ):
-  - GEMINI_API_KEY
   - TELEGRAM_BOT_TOKEN
   - TELEGRAM_CHAT_ID
   - FORCE_TEST (volitelné: 'true' pro ruční testovací ping z workflow_dispatch)
@@ -29,12 +27,14 @@ import requests
 
 from fundamental_agent import (
     WATCHLIST,
-    markdown_to_telegram_html,
-    run_smart_alerts,
+    collect_daily_move_alerts,
+    collect_earnings_alerts,
+    fetch_watchlist_hard_metrics,
     split_telegram_messages,
 )
 
 TELEGRAM_SAFE_LIMIT = 3850
+DAILY_MOVE_THRESHOLD_PCT = 5.0
 
 
 def _now_prague_label() -> str:
@@ -123,13 +123,15 @@ def send_telegram_chunk(
     raise RuntimeError(f"Telegram API vrátilo HTTP {resp.status_code}: {desc}")
 
 
-def build_alert_messages(alerts_data: dict[str, Any]) -> list[str]:
-    """Sestaví přehlednou českou zprávu na Telegram pouze ze sekcí, které skutečně nastaly."""
+def build_alert_messages(
+    earnings_alerts: list[dict[str, Any]],
+    move_alerts: list[dict[str, Any]],
+) -> list[str]:
+    """Sestaví přehlednou českou zprávu na Telegram pouze z aktivních tvrdých sekcí."""
     ts_label = html_escape(_now_prague_label(), quote=False)
     sections: list[str] = []
 
     # 1) 📅 EARNINGS ALERT
-    earnings_alerts = alerts_data.get("earnings_alerts") or []
     if earnings_alerts:
         e_lines = ["<b>📅 EARNINGS ALERT</b>"]
         for item in earnings_alerts:
@@ -146,7 +148,6 @@ def build_alert_messages(alerts_data: dict[str, Any]) -> list[str]:
         sections.append("\n".join(e_lines))
 
     # 2) ⚡ SILNÝ DENNÍ POHYB
-    move_alerts = alerts_data.get("move_alerts") or []
     if move_alerts:
         m_lines = ["<b>⚡ SILNÝ DENNÍ POHYB</b>"]
         for item in move_alerts:
@@ -161,25 +162,14 @@ def build_alert_messages(alerts_data: dict[str, Any]) -> list[str]:
             )
         sections.append("\n".join(m_lines))
 
-    # 3) 🚨 ZÁSADNÍ ZPRÁVA (24 h)
-    news_alerts = alerts_data.get("news_alerts") or []
-    if news_alerts:
-        n_lines = ["<b>🚨 ZÁSADNÍ ZPRÁVA (24 h)</b>"]
-        for raw_alert in news_alerts:
-            formatted = markdown_to_telegram_html(f"- {raw_alert}")
-            if formatted:
-                n_lines.append(formatted)
-        if len(n_lines) > 1:
-            sections.append("\n".join(n_lines))
-
     if not sections:
         return []
 
     header = (
-        f"<b>🔔 CHYTRÉ ALERTY WATCHLISTU ({len(WATCHLIST)} firem)</b>\n"
+        f"<b>🔔 BURZOVNÍ ALERTY WATCHLISTU ({len(WATCHLIST)} firem)</b>\n"
         f"<i>{ts_label}</i>"
     )
-    footer = "<i>Pouze událostní fakta — bez technické analýzy a bez investičních rad.</i>"
+    footer = "<i>Pouze tvrdá data z burzy (yfinance) — bez investičních rad.</i>"
     full_html = f"{header}\n\n" + "\n\n".join(sections) + f"\n\n{footer}"
 
     chunks = split_telegram_messages(full_html, max_len=TELEGRAM_SAFE_LIMIT)
@@ -192,16 +182,15 @@ def build_alert_messages(alerts_data: dict[str, Any]) -> list[str]:
 def build_force_test_message() -> str:
     ts_label = html_escape(_now_prague_label(), quote=False)
     return (
-        f"<b>✅ Test chytrých alertů OK</b>\n"
+        f"<b>✅ Test burzovních alertů OK</b>\n"
         f"<i>{ts_label}</i>\n\n"
-        f"Zkontrolováno všech {len(WATCHLIST)} firem watchlistu — aktuálně se nespustil žádný ze 3 alertů "
-        f"(tichý režim funguje správně)."
+        f"Zkontrolováno všech {len(WATCHLIST)} firem watchlistu — aktuálně se nespustil žádný ze 2 alertů "
+        f"(Earnings / Daily Close ±5 %). Tichý režim funguje správně."
     )
 
 
 def main() -> int:
     try:
-        gemini_api_key = _get_required_env("GEMINI_API_KEY")
         telegram_token = _get_required_env("TELEGRAM_BOT_TOKEN")
         telegram_chat_id = _get_required_env("TELEGRAM_CHAT_ID")
     except RuntimeError as exc:
@@ -210,28 +199,27 @@ def main() -> int:
 
     force_test = _is_force_test()
     print(
-        f"[INFO] Spouštím kontrolu chytrých alertů pro {len(WATCHLIST)} firem "
+        f"[INFO] Spouštím kontrolu tvrdých burzovních alertů pro {len(WATCHLIST)} firem "
         f"(force_test={force_test})..."
     )
 
     try:
-        alerts_data = run_smart_alerts(gemini_api_key)
+        metrics_map = fetch_watchlist_hard_metrics()
+        earnings_alerts = collect_earnings_alerts(metrics_map)
+        move_alerts = collect_daily_move_alerts(
+            threshold_pct=DAILY_MOVE_THRESHOLD_PCT,
+            allow_stale_session=False,
+        )
     except Exception as exc:
         print(f"[CHYBA ALERTŮ] {exc}", file=sys.stderr)
         return 1
 
-    e_cnt = len(alerts_data.get("earnings_alerts") or [])
-    m_cnt = len(alerts_data.get("move_alerts") or [])
-    n_cnt = len(alerts_data.get("news_alerts") or [])
     print(
-        f"[INFO] Výsledek kontroly: earnings_alerty={e_cnt}, "
-        f"silne_pohyby={m_cnt}, zasadni_zpravy_24h={n_cnt}."
+        f"[INFO] Výsledek kontroly: earnings_alerty={len(earnings_alerts)}, "
+        f"silne_pohyby={len(move_alerts)}."
     )
 
-    if alerts_data.get("news_error"):
-        print(f"[VAROVÁNÍ RSS/GEMINI] {alerts_data['news_error']}", file=sys.stderr)
-
-    messages = build_alert_messages(alerts_data)
+    messages = build_alert_messages(earnings_alerts, move_alerts)
     if not messages:
         if force_test:
             print("[INFO] Žádný reálný alert, ale force_test=true — odesílám testovací ping.")
@@ -256,7 +244,7 @@ def main() -> int:
         if idx < len(messages):
             time.sleep(0.6)
 
-    print("[OK] Chytré alerty úspěšně odeslány na Telegram.")
+    print("[OK] Burzovní alerty úspěšně odeslány na Telegram.")
     return 0
 
 
