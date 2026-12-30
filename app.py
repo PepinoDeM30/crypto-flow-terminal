@@ -1362,7 +1362,7 @@ def render_ai_result(result: dict) -> None:
     """Vykreslí výsledek Fundamentálního AI Agenta včetně metadat a živých RSS zdrojů."""
     gen_dt = result.get("generated_at")
     ts_str = gen_dt.astimezone().strftime("%d. %m. %Y %H:%M") if isinstance(gen_dt, datetime) else "—"
-    model_safe = html_escape(str(result.get("model", "gemini-3.5-flash-lite")))
+    model_safe = html_escape(str(result.get("model", "gemini-3.6-flash")))
     sources = result.get("sources") or []
     rss_count = int(result.get("rss_count") or len(sources))
     grounded_label = (
@@ -1391,6 +1391,12 @@ def render_ai_result(result: dict) -> None:
                     lines.append(f"- [{title}]({uri})")
             if lines:
                 st.markdown("\n".join(lines))
+
+    search_status = "Zapnuto" if result.get("google_search_active") else "Vypnuto"
+    render_html(
+        f'<div class="muted" style="font-size:0.72rem; margin-top:0.35rem;">'
+        f"Model: {model_safe} • Živé vyhledávání: {search_status}</div>"
+    )
 
 
 def sanitize_err(msg: str) -> str:

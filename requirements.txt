@@ -3,3 +3,4 @@ pandas
 requests
 plotly
 yfinance>=0.2.61
+google-genai>=1.0.0

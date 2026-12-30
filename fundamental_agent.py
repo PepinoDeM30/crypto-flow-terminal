@@ -1,7 +1,7 @@
-"""Sdílený Fundamentální AI Agent (yfinance tvrdá data + PEAD + živé RSS + Gemini 3.5 Flash-Lite).
+"""Sdílený Fundamentální AI Agent (yfinance tvrdá data + PEAD + živé RSS + Google Search + Gemini Flash).
 
 Používá se jak v mobilní Streamlit aplikaci (app.py), tak v automatickém
-denním Telegram radaru (daily_radar.py) bez závislosti na Streamlit a bez
+burzovním Telegram botovi (daily_radar.py) bez závislosti na Streamlit a bez
 nutnosti placeného API tarifu (100% zdarma).
 """
 
@@ -28,6 +28,13 @@ try:
     import yfinance as yf
 except Exception:  # pragma: no cover
     yf = None  # type: ignore[assignment]
+
+try:
+    from google import genai as google_genai
+    from google.genai import types as genai_types
+except Exception:  # pragma: no cover
+    google_genai = None  # type: ignore[assignment]
+    genai_types = None  # type: ignore[assignment]
 
 try:
     from zoneinfo import ZoneInfo
@@ -197,14 +204,12 @@ MACRO_NEWS_QUERIES: tuple[tuple[str, str], ...] = (
     ),
 )
 
-# Bezplatné modely Gemini Flash na generativelanguage.googleapis.com
+# Modely Gemini Flash v přesném pořadí fallbacku (primární -> záložní)
 DEFAULT_FLASH_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.5-flash",
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
 )
 
 RSS_HEADERS: dict[str, str] = {
@@ -217,13 +222,15 @@ RSS_HEADERS: dict[str, str] = {
 
 SYSTEM_INSTRUCTION = """Jsi zkušený fundamentální akciový analytik a informační radar.
 Dodržuj BEZ VÝJIMKY tato pravidla:
-1. Piš VÝHRADNĚ česky, věcně, konkrétně a bez omáčky (žádné zdvořilostní úvody ani závěry).
+1. Piš VÝHRADNĚ česky, věcně, stručně, strukturovaně a bez omáčky (žádné zdvořilostní úvody ani závěry).
 2. ZÁKAZ technické analýzy: nikdy nezmiňuj grafy, supporty, rezistence, RSI, MACD, klouzavé průměry, trendové čáry, cenové formace ani technické indikátory.
 3. ZÁKAZ investičních doporučení: nikdy nepoužívej rady typu „kup“, „prodej“, „drž“, „přikup“, „redukuj“, „atraktivní nákupní příležitost“ apod. Obchodní rozhodnutí jsou čistě na uživateli.
-4. Pracuj výhradně s přiloženými tvrdými daty (yfinance: valuace, marže, růst, FCF, kalendář earnings, historie PEAD) a přiloženými živými RSS zprávami. Nikdy si nevymýšlej čísla, data earnings ani zprávy. Pokud pro danou firmu v přiložených zprávách za posledních 7–14 dní není zásadní novinka, uveď to věcně.
+4. Aktivně propojuj a porovnávej přiložená tvrdá fundamentální data (yfinance: cena, vzdálenost od 52T High, Trailing/Forward P/E, růst tržeb YoY, hrubá a provozní marže, Free Cash Flow, Hotovost/Dluh, kalendář Earnings a historický skok PEAD) s aktuálními událostmi z živého vyhledávání (Google Search) a přiložených RSS zpráv.
+   - Výslovně upozorňuj na případné rozpory a rizika: např. vysoká valuace vs. zpomalující růst tržeb, tlak na hrubou/provozní marži, vysoké zadlužení vůči hotovosti/FCF nebo zvýšené riziko blížících se Earnings.
+   - Nikdy si nevymýšlej chybějící čísla, data earnings ani zprávy. Pokud údaj chybí („—“) a nelze jej spolehlivě ověřit, uveď to věcně.
 5. U firem s blížícími se Earnings do 14 dní na ně vždy jasně upozorni (včetně přesného data a počtu dnů) a v radaru použij semafor 🔴.
 6. Striktně dodržuj přiřazení firem a u každé firmy vždy vypiš přesný ticker v zadání:
-   - SPCX = výhradně SpaceX (včetně xAI), NIKDY nezaměňovat se SPAC ETF!
+   - SPCX = výhradně SpaceX (včetně Starlink a xAI), NIKDY nezaměňovat se SPAC ETF!
    - ANT = výhradně Anthropic (AI společnost, tvůrce Claude).
    - SNDK = výhradně SanDisk Corporation.
    - VRT = vždy vypisuj jako VRT (Vertiv), nikdy jen samotné Vertiv.
@@ -2130,6 +2137,86 @@ def build_quick_radar_prompt(
     )
 
 
+def _format_cash_debt_with_ratio_cs(cash: Any, debt: Any) -> str:
+    """Bezpečně naformátuje Hotovost / Dluh včetně poměru (ošetřuje None/NaN a dělení nulou)."""
+    base = fmt_cash_vs_debt_cs(cash, debt)
+    c_num = _safe_num(cash)
+    d_num = _safe_num(debt)
+    if c_num is not None and d_num is not None:
+        if d_num > 1e-6:
+            ratio = c_num / d_num
+            ratio_s = f"{ratio:.2f}".replace(".", ",")
+            return f"{base} (poměr Hotovost/Dluh: {ratio_s}x)"
+        if abs(d_num) <= 1e-6:
+            return f"{base} (bez dluhu)"
+    return base
+
+
+def _format_rss_context_for_detail(
+    norm: str,
+    company_name: str,
+    rss_bundle: dict[str, Any] | None,
+) -> list[str]:
+    rss_lines: list[str] = [f"\n=== DOPLŇKOVÉ ŽIVÉ RSS ZPRÁVY PRO {norm} ({company_name}) ==="]
+    grouped = (rss_bundle or {}).get("grouped") or {}
+    if not grouped:
+        rss_lines.append("- Žádné doplňkové RSS zprávy.")
+        return rss_lines
+    for section_label, items in grouped.items():
+        rss_lines.append(f"\n[{section_label}]")
+        if items:
+            for it in items:
+                extra = f" — {it['summary']}" if it.get("summary") else ""
+                rss_lines.append(f"- [{it['date_str']} | {it['source']}] {it['title']}{extra}")
+        else:
+            rss_lines.append("- Žádné nové RSS zprávy v této kategorii.")
+    return rss_lines
+
+
+def _build_pre_ipo_fundamental_prompt(
+    norm: str,
+    company_name: str,
+    identity: str,
+    rss_bundle: dict[str, Any] | None,
+) -> str:
+    """Speciální pre-IPO prompt pro neveřejné firmy (SPCX — SpaceX, ANT — Anthropic) bez yfinance dat."""
+    today = _today_iso_cs()
+    rss_lines = _format_rss_context_for_detail(norm, company_name, rss_bundle)
+
+    identity_guard = (
+        "KRITICKÁ POJISTKA: SPCX zde znamená VÝHRADNĚ soukromou společnost SpaceX (včetně Starlink a xAI). "
+        "NIKDY neuváděj data ani ceny burzovního fondu The SPAC and New Issue ETF (SPCX)!"
+        if norm == "SPCX"
+        else (
+            "KRITICKÁ POJISTKA: ANT zde znamená VÝHRADNĚ soukromou AI společnost Anthropic PBC (tvůrce modelů Claude). "
+            "NIKDY nezaměňuj s žádným burzovním tickerem!"
+            if norm == "ANT"
+            else f"KRITICKÁ POJISTKA: {norm} ({company_name}) je neveřejná pre-IPO společnost bez standardních burzovních výkazů."
+        )
+    )
+
+    return (
+        f"Dnešní datum: {today}.\n"
+        f"Vypracuj věcný, stručný pre-IPO fundamentální rozbor neveřejné společnosti: {identity}.\n"
+        f"{identity_guard}\n"
+        "Aktivně využij živé vyhledávání na webu (Google Search) pro nejčerstvější ověřené informace a doplň je o přiložené RSS titulky.\n"
+        "Pro tuto firmu záměrně NEJSOU použity žádné burzovní metriky z Yahoo Finance.\n"
+        + "\n".join(rss_lines)
+        + "\n\n"
+        "POŽADOVANÁ STRUKTURA VÝSTUPU (ČESKY, STRUČNĚ, KONKRÉTNĚ, BEZ OMÁČKY):\n\n"
+        f"## {norm} — {company_name} (Pre-IPO)\n\n"
+        "### a) Aktuální stav příprav IPO / SEC\n"
+        "- Konkrétní stav příprav vstupu na burzu (podání u SEC / S-1, případný spin-off, časový rámec, poradci/banky, lockup či přímé nabídky).\n\n"
+        "### b) Poslední známá valuace a příjmy\n"
+        "- Poslední známé investiční kolo nebo tender offer (valuace, hlavní investoři) a poslední reportované či důvěryhodně odhadované tržby / ARR, cashflow a kapitálová pozice.\n\n"
+        "### c) Klíčové milníky produktu a byznysu\n"
+        "- 3–5 konkrétních nedávných produktových, technologických, infrastrukturních nebo komerčních milníků a klíčových partnerství.\n\n"
+        "### d) Hlavní rizika\n"
+        "- 3–5 konkrétních fundamentálních rizik (kapitálová náročnost, konkurence, regulace, ředění / dilution, struktura řízení, exekuční rizika).\n\n"
+        "PŘIPOMÍNKA: Čistě česky, věcně, nic si nevymýšlej; ZÁKAZ technické analýzy a ZÁKAZ investičních doporučení typu „kup/prodej“."
+    )
+
+
 def build_detailed_fundamental_prompt(
     ticker: str,
     rss_bundle: dict[str, Any],
@@ -2147,44 +2234,41 @@ def build_detailed_fundamental_prompt(
         company_name = norm
         identity = f"{norm} (veřejně obchodovaná společnost)"
 
-    extra_risk_rule = ""
-    if norm in IPO_LOCKUP_TICKERS:
-        extra_risk_rule = (
-            " ZVLÁŠTNÍ POŽADAVEK PRO TUTO FIRMU (neveřejná firma / nové IPO): "
-            "explicitně vyhodnoť stav lockup expirací, riziko ředění akcií (dilution), "
-            "insider prodeje a kapitálovou/valuační strukturu."
-        )
+    # Speciální pre-IPO režim pro neveřejné firmy (SPCX — SpaceX, ANT — Anthropic)
+    if is_private_ticker(norm) or (isinstance(metrics, dict) and metrics.get("is_private")):
+        return _build_pre_ipo_fundamental_prompt(norm, company_name, identity, rss_bundle)
 
-    # Blok tvrdých metrik + PEAD
-    hard_lines: list[str] = [f"=== TVRDÁ FUNDAMENTÁLNÍ DATA (YFINANCE) PRO {norm} ==="]
-    if metrics and not metrics.get("is_private"):
-        ern_warn = (
-            " ⚠️ POZOR: EARNINGS DO 14 DNÍ — VÝRAZNĚ ZDŮRAZNI!"
-            if isinstance(metrics.get("days_to_earnings"), int) and 0 <= metrics["days_to_earnings"] <= 14
-            else ""
-        )
-        hard_lines.extend(
-            [
-                f"- Další Earnings: {metrics.get('earnings_display', '—')}{ern_warn}",
-                f"- Pokles od 52T High: {fmt_pct_cs(metrics.get('pct_from_52w_high'), signed=True)}",
-                f"- Forward P/E: {fmt_pe_cs(metrics.get('forward_pe'))} | Trailing P/E: {fmt_pe_cs(metrics.get('trailing_pe'))}",
-                f"- Růst tržeb YoY: {fmt_pct_cs(metrics.get('revenue_growth_yoy'), signed=True)}",
-                f"- Hrubá marže: {fmt_pct_cs(metrics.get('gross_margin'))} | Provozní marže: {fmt_pct_cs(metrics.get('operating_margin'))}",
-                f"- Free Cash Flow: {fmt_usd_billions_cs(metrics.get('free_cash_flow'))}",
-                f"- Hotovost vs. Dluh: {fmt_cash_vs_debt_cs(metrics.get('total_cash'), metrics.get('total_debt'))}",
-            ]
-        )
-    else:
-        hard_lines.append("- Neveřejná firma bez veřejných burzovních výkazů na Yahoo Finance (pracuj čistě z RSS zpráv).")
+    m = metrics if isinstance(metrics, dict) else {}
+    days_ern = m.get("days_to_earnings")
+    ern_warn = (
+        " ⚠️ POZOR: EARNINGS DO 14 DNÍ — VÝRAZNĚ ZDŮRAZNI RIZIKO!"
+        if isinstance(days_ern, int) and 0 <= days_ern <= 14
+        else ""
+    )
+    ern_disp = str(m.get("earnings_display") or "—")
+    avg_jump_disp = str((pead or {}).get("avg_abs_day1_display") or "—")
+
+    # Kompletní blok tvrdých metrik (ošetřený proti None / NaN)
+    hard_lines: list[str] = [
+        f"=== TVRDÁ FUNDAMENTÁLNÍ DATA (YFINANCE) PRO {norm} ===",
+        f"- Aktuální cena: {fmt_usd_price_cs(m.get('price'))} | 52T High: {fmt_usd_price_cs(m.get('high_52w'))} | Vzdálenost od 52T High: {fmt_pct_cs(m.get('pct_from_52w_high'), signed=True)}",
+        f"- Trailing P/E: {fmt_pe_cs(m.get('trailing_pe'))} | Forward P/E: {fmt_pe_cs(m.get('forward_pe'))}",
+        f"- Růst tržeb YoY: {fmt_pct_cs(m.get('revenue_growth_yoy'), signed=True)}",
+        f"- Hrubá marže: {fmt_pct_cs(m.get('gross_margin'))} | Provozní marže: {fmt_pct_cs(m.get('operating_margin'))}",
+        f"- Free Cash Flow (TTM): {fmt_usd_billions_cs(m.get('free_cash_flow'))}",
+        f"- Hotovost / Dluh: {_format_cash_debt_with_ratio_cs(m.get('total_cash'), m.get('total_debt'))}",
+        f"- Nejbližší Earnings: {ern_disp}{ern_warn}",
+        f"- Historický průměrný skok v Den +1 (PEAD): {avg_jump_disp}",
+    ]
 
     if pead and pead.get("rows"):
         hard_lines.append(
-            f"\n=== HISTORIE POSLEDNÍCH {len(pead['rows'])} EARNINGS (PEAD — PRŮMĚRNÝ SKOK DEN +1: {pead.get('avg_abs_day1_display', '—')}) ==="
+            f"\n=== HISTORIE POSLEDNÍCH {len(pead['rows'])} EARNINGS (PEAD — PRŮMĚRNÝ SKOK DEN +1: {avg_jump_disp}) ==="
         )
         for r in pead["rows"]:
             hard_lines.append(
-                f"- {r['date_display']} ({r['session']}): EPS {r['eps_display']} | "
-                f"Den +1: {r['day1_display']} | Další týden (+5 dnů): {r['week_after_display']} | {r['behavior']}"
+                f"- {r.get('date_display', '—')} ({r.get('session', '')}): EPS {r.get('eps_display', '—')} | "
+                f"Den +1: {r.get('day1_display', '—')} | Další týden (+5 dnů): {r.get('week_after_display', '—')} | {r.get('behavior', '—')}"
             )
 
     if quarterly and quarterly.get("rows"):
@@ -2194,41 +2278,38 @@ def build_detailed_fundamental_prompt(
         for q in quarterly["rows"]:
             chg = f" ({q['rev_chg_display']})" if q.get("rev_chg_display") else ""
             hard_lines.append(
-                f"- {q['quarter_label']}: Tržby {q['revenue_display']}{chg} | "
-                f"Hrubá/Prov. marže {q['margins_display']} | FCF {q['fcf_display']}"
+                f"- {q.get('quarter_label', '—')}: Tržby {q.get('revenue_display', '—')}{chg} | "
+                f"Hrubá/Prov. marže {q.get('margins_display', '—')} | FCF {q.get('fcf_display', '—')}"
             )
 
-    rss_lines: list[str] = [f"\n=== ŽIVÉ RSS ZPRÁVY PRO {norm} ({company_name}) ==="]
-    grouped = rss_bundle.get("grouped") or {}
-    for section_label, items in grouped.items():
-        rss_lines.append(f"\n[{section_label}]")
-        if items:
-            for it in items:
-                extra = f" — {it['summary']}" if it.get("summary") else ""
-                rss_lines.append(f"- [{it['date_str']} | {it['source']}] {it['title']}{extra}")
-        else:
-            rss_lines.append("- Žádné nové RSS zprávy v této kategorii.")
+    rss_lines = _format_rss_context_for_detail(norm, company_name, rss_bundle)
 
     return (
         f"Dnešní datum: {today}.\n"
         f"Vypracuj věcný, hloubkový fundamentální rozbor společnosti: {identity}.\n"
-        "Vycházej přesně z přiložených tvrdých dat (yfinance), historie reakcí na earnings (PEAD) a živých RSS zpráv.\n\n"
+        "Vycházej z přiložených tvrdých dat (yfinance), historie reakcí na earnings (PEAD), kvartálního vývoje, "
+        "doplňkových RSS zpráv a aktivně si přes Google Search ověř nejčerstvější výsledky, guidance a aktuální zprávy.\n\n"
         + "\n".join(hard_lines)
         + "\n"
         + "\n".join(rss_lines)
         + "\n\n"
         "POŽADOVANÁ STRUKTURA VÝSTUPU (ČESKY, STRUČNĚ, KONKRÉTNĚ, BEZ OMÁČKY):\n\n"
         f"## {norm} — {company_name}\n\n"
-        "### a) Nejnovější zprávy a katalyzátory\n"
-        "- 3–5 konkrétních bodů z přiložených aktuálních zpráv (produkty, zakázky, partnerství, regulace, kapacity).\n\n"
-        "### b) Nejbližší termín výsledků (earnings), očekávání a historický kontext PEAD\n"
-        "- Přesné datum nejbližších výsledků z tvrdých dat výše (pokud do 14 dní, výrazně na něj upozorni).\n"
-        "- Co trh nejvíce sleduje a stručná interpretace historické reakce po earnings (typický skok v Den +1 a zda spíše driftuje nebo vrací gap — čistě statisticky, bez TA).\n\n"
-        "### c) Klíčové fundamentální metriky\n"
-        "- Růst tržeb, marže (hrubá/provozní), Free Cash Flow, rozvaha (hotovost vs. dluh) a valuace (Fwd P/E, Trailing P/E) — přesně podle přiložených tvrdých dat.\n\n"
+        "### a) Aktuální zprávy a katalyzátory\n"
+        "- 3–5 konkrétních bodů z živého vyhledávání a RSS (čerstvé výsledky, guidance, produkty, zakázky, kapacity, partnerství, regulace).\n\n"
+        "### b) Tvrdá čísla vs. aktuální vývoj (valuace, růst, marže, rozvaha)\n"
+        "- Aktivně porovnej přiložená tvrdá čísla s realitou byznysu:\n"
+        "  * Valuace (Trailing P/E, Forward P/E, vzdálenost od 52T High) vs. tempo růstu tržeb YoY — upozorni na případný rozpor.\n"
+        "  * Hrubá a provozní marže a tvorba Free Cash Flow (TTM) — zhodnoť kvalitu ziskovosti či tlak na marže.\n"
+        "  * Rozvaha (Hotovost / Dluh) — zhodnoť finanční polštář nebo dluhové riziko.\n"
+        "- Chybějící metriky („—“) si nevymýšlej.\n\n"
+        "### c) Nejbližší Earnings a historický kontext PEAD\n"
+        "- Přesné datum nejbližších výsledků a odpočet dnů (pokud do 14 dní, výrazně na riziko upozorni), "
+        "co trh sleduje a jaký je historický průměrný skok v Den +1 (PEAD) — čistě statisticky, bez TA.\n\n"
         "### d) Hlavní fundamentální rizika / red flags\n"
-        "- 3–5 konkrétních fundamentálních rizik (konkurence, koncentrace zákazníků, regulace, "
-        f"maržový tlak, zadlužení, exekuce).{extra_risk_rule}\n\n"
+        "- 3–5 konkrétních fundamentálních rizik (konkurence, koncentrace zákazníků, tlak na marže, zadlužení, regulace, exekuce, riziko Earnings).\n\n"
+        "### e) Verdikt k fundamentu vs. číslům\n"
+        "- 2–3 věcné věty shrnující poměr mezi silou fundamentu, tvrdými čísly a hlavními riziky (přísně BEZ investičních doporučení typu „kup/prodej“).\n\n"
         "PŘIPOMÍNKA: ZÁKAZ technické analýzy a ZÁKAZ rad kup/prodej."
     )
 
@@ -2297,7 +2378,7 @@ def enrich_radar_text_with_metrics(
 
 
 # ==============================================================================
-# VOLÁNÍ GEMINI REST API (BEZPLATNÝ GEMINI 3.5 FLASH-LITE)
+# VOLÁNÍ GEMINI API (OFICIÁLNÍ SDK google-genai + GOOGLE SEARCH GROUNDING + FALLBACK)
 # ==============================================================================
 def _extract_error_detail(resp: requests.Response) -> tuple[str, str]:
     """Bezpečně vytáhne (reason, message) z chybové odpovědi API bez úniku klíče."""
@@ -2307,7 +2388,7 @@ def _extract_error_detail(resp: requests.Response) -> tuple[str, str]:
             data = data[0]
         err = data.get("error", {}) if isinstance(data, dict) else {}
         msg = str(err.get("message", "") or "").strip()
-        reason = ""
+        reason = str(err.get("status", "") or "").strip()
         for d in err.get("details", []) or []:
             if isinstance(d, dict) and d.get("reason"):
                 reason = str(d["reason"])
@@ -2339,29 +2420,155 @@ def _parse_gemini_text(payload: dict[str, Any]) -> str:
     return text
 
 
-def call_gemini_flash(
-    api_key: str,
+def _extract_rest_grounding_sources(payload: dict[str, Any]) -> list[dict[str, str]]:
+    """Vytáhne webové zdroje z groundingMetadata (REST odpověď)."""
+    sources: list[dict[str, str]] = []
+    seen: set[str] = set()
+    try:
+        candidates = payload.get("candidates") or []
+        if not candidates:
+            return []
+        gm = candidates[0].get("groundingMetadata") or {}
+        for chunk in gm.get("groundingChunks") or []:
+            web = chunk.get("web") if isinstance(chunk, dict) else None
+            if not isinstance(web, dict):
+                continue
+            uri = str(web.get("uri") or "").strip()
+            title = str(web.get("title") or "Web zdroj").strip()
+            if uri and uri not in seen:
+                seen.add(uri)
+                sources.append({"title": f"[Web] {title}", "uri": uri})
+    except Exception:
+        return []
+    return sources
+
+
+def _extract_sdk_response_text_and_sources(response: Any) -> tuple[str, list[dict[str, str]]]:
+    """Bezpečně vytáhne text i Google Search grounding zdroje z odpovědi google-genai SDK."""
+    text = ""
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        cand0 = candidates[0]
+        content = getattr(cand0, "content", None)
+        parts = getattr(content, "parts", None) or []
+        chunks = [
+            str(getattr(p, "text", "") or "")
+            for p in parts
+            if getattr(p, "text", None) and not getattr(p, "thought", False)
+        ]
+        text = "\n".join(c.strip() for c in chunks if c.strip()).strip()
+
+    if not text:
+        try:
+            raw_t = getattr(response, "text", None)
+            if raw_t:
+                text = str(raw_t).strip()
+        except Exception:
+            text = ""
+
+    if not text:
+        finish = getattr(candidates[0], "finish_reason", "UNKNOWN") if candidates else "EMPTY"
+        raise RuntimeError(f"Gemini vrátil prázdný text (finishReason: {finish}).")
+
+    web_sources: list[dict[str, str]] = []
+    seen_uris: set[str] = set()
+    try:
+        if candidates:
+            gm = getattr(candidates[0], "grounding_metadata", None)
+            g_chunks = getattr(gm, "grounding_chunks", None) or []
+            for ch in g_chunks:
+                web = getattr(ch, "web", None)
+                if web is None:
+                    continue
+                uri = str(getattr(web, "uri", "") or "").strip()
+                title = str(getattr(web, "title", "") or "Web zdroj").strip()
+                if uri and uri not in seen_uris:
+                    seen_uris.add(uri)
+                    web_sources.append({"title": f"[Web] {title}", "uri": uri})
+    except Exception:
+        pass
+
+    return text, web_sources
+
+
+def _classify_gemini_exception(exc: Exception) -> tuple[int | None, str, str]:
+    """Vytáhne (http_code, status_upper, message) z google-genai APIError nebo obecné výjimky."""
+    code_raw = getattr(exc, "code", None)
+    if code_raw is None:
+        code_raw = getattr(exc, "status_code", None)
+    try:
+        code = int(code_raw) if code_raw is not None else None
+    except (TypeError, ValueError):
+        code = None
+
+    status = str(getattr(exc, "status", "") or "").strip().upper()
+    msg = str(getattr(exc, "message", "") or str(exc) or "").strip()
+    low = f"{status} {msg}".lower()
+
+    if code is None:
+        if "404" in low or "not_found" in low or "not found" in low:
+            code = 404
+        elif "429" in low or "resource_exhausted" in low or "quota" in low or "rate limit" in low:
+            code = 429
+        elif "403" in low or "permission_denied" in low:
+            code = 403
+        elif "401" in low or "unauthenticated" in low or "api_key_invalid" in low:
+            code = 401
+        elif "503" in low or "unavailable" in low:
+            code = 503
+        elif "400" in low or "invalid_argument" in low:
+            code = 400
+
+    return code, status, msg[:260]
+
+
+def _is_invalid_api_key_error(code: int | None, status: str, msg: str) -> bool:
+    low = f"{status} {msg}".lower()
+    if code == 401:
+        return True
+    if "api_key_invalid" in low or "api key not valid" in low or "invalid api key" in low:
+        return True
+    return False
+
+
+def _call_single_model_sdk(
+    client: Any,
+    model: str,
     user_prompt: str,
     *,
-    models: tuple[str, ...] | None = None,
-    timeout: int = 90,
-    temperature: float = 0.2,
-    max_output_tokens: int = 8192,
-) -> dict[str, Any]:
-    """Zavolá bezplatný Gemini Flash REST endpoint (generativelanguage.googleapis.com/v1beta)."""
-    key = str(api_key or "").strip()
-    if not key:
-        raise RuntimeError("Chybí GEMINI_API_KEY.")
+    temperature: float,
+    max_output_tokens: int,
+    use_google_search: bool,
+) -> tuple[str, list[dict[str, str]]]:
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "temperature": temperature,
+        "max_output_tokens": max_output_tokens,
+    }
+    if use_google_search:
+        config_kwargs["tools"] = [
+            genai_types.Tool(google_search=genai_types.GoogleSearch())
+        ]
+    config = genai_types.GenerateContentConfig(**config_kwargs)
+    response = client.models.generate_content(
+        model=model,
+        contents=user_prompt,
+        config=config,
+    )
+    return _extract_sdk_response_text_and_sources(response)
 
-    env_model = str(os.environ.get("GEMINI_MODEL", "") or "").strip()
-    model_list: list[str] = []
-    if env_model:
-        model_list.append(env_model)
-    for m in models or DEFAULT_FLASH_MODELS:
-        if m not in model_list:
-            model_list.append(m)
 
-    payload = {
+def _call_single_model_rest(
+    api_key: str,
+    model: str,
+    user_prompt: str,
+    *,
+    timeout: int,
+    temperature: float,
+    max_output_tokens: int,
+    use_google_search: bool,
+) -> tuple[str, list[dict[str, str]]]:
+    payload: dict[str, Any] = {
         "systemInstruction": {
             "parts": [{"text": SYSTEM_INSTRUCTION}],
         },
@@ -2376,49 +2583,135 @@ def call_gemini_flash(
             "maxOutputTokens": max_output_tokens,
         },
     }
+    if use_google_search:
+        payload["tools"] = [{"google_search": {}}]
 
     headers = {
         "Content-Type": "application/json",
-        "x-goog-api-key": key,
+        "x-goog-api-key": api_key,
     }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if resp.status_code == 200:
+        data = resp.json()
+        return _parse_gemini_text(data), _extract_rest_grounding_sources(data)
 
+    reason, msg = _extract_error_detail(resp)
+    err = RuntimeError(msg or f"HTTP {resp.status_code}")
+    setattr(err, "code", resp.status_code)
+    setattr(err, "status", reason)
+    setattr(err, "message", msg)
+    raise err
+
+
+def call_gemini_flash(
+    api_key: str,
+    user_prompt: str,
+    *,
+    models: tuple[str, ...] | None = None,
+    enable_google_search: bool = False,
+    timeout: int = 90,
+    temperature: float = 0.2,
+    max_output_tokens: int = 8192,
+) -> dict[str, Any]:
+    """Zavolá Gemini Flash přes oficiální SDK google-genai (s REST fallbackem), pořadím záložních modelů a Google Search pojistkou."""
+    key = str(api_key or "").strip()
+    if not key:
+        raise RuntimeError("Chybí GEMINI_API_KEY.")
+
+    env_model = str(os.environ.get("GEMINI_MODEL", "") or "").strip()
+    model_list: list[str] = []
+    if env_model:
+        model_list.append(env_model)
+    for m in models or DEFAULT_FLASH_MODELS:
+        if m not in model_list:
+            model_list.append(m)
+
+    use_sdk = google_genai is not None and genai_types is not None
+    client = google_genai.Client(api_key=key) if use_sdk else None
+    endpoint_tag = "google-genai-sdk" if use_sdk else "generativelanguage-v1beta"
+
+    # Průchod 1: s Google Search Grounding (pokud požadováno);
+    # Průchod 2 (pojistka Free Tieru): bez vyhledávacího nástroje, pokud selže na kvótě/oprávnění.
+    search_passes: list[bool] = [True, False] if enable_google_search else [False]
+    missing_models: set[str] = set()
     last_error = "Neznámá chyba Gemini API."
-    for model in model_list:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-        except requests.RequestException as exc:
-            last_error = f"Chyba síťového připojení ke Gemini API ({type(exc).__name__})."
-            continue
 
-        if resp.status_code == 200:
-            text = _parse_gemini_text(resp.json())
-            return {
-                "text": text,
-                "model": model,
-                "endpoint": "generativelanguage-v1beta",
-                "generated_at": datetime.now(timezone.utc),
-            }
+    for use_search in search_passes:
+        for model in model_list:
+            if model in missing_models:
+                continue
+            try:
+                if use_sdk and client is not None:
+                    text, web_sources = _call_single_model_sdk(
+                        client,
+                        model,
+                        user_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        use_google_search=use_search,
+                    )
+                else:
+                    text, web_sources = _call_single_model_rest(
+                        key,
+                        model,
+                        user_prompt,
+                        timeout=timeout,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        use_google_search=use_search,
+                    )
+                return {
+                    "text": text,
+                    "model": model,
+                    "google_search_active": use_search,
+                    "web_sources": web_sources,
+                    "endpoint": endpoint_tag,
+                    "generated_at": datetime.now(timezone.utc),
+                }
+            except requests.RequestException as exc:
+                last_error = f"[{model}] Chyba síťového připojení ke Gemini API ({type(exc).__name__})."
+                continue
+            except Exception as exc:
+                code, status, msg = _classify_gemini_exception(exc)
+                detail = f"HTTP {code}" if code is not None else type(exc).__name__
+                if status:
+                    detail += f" ({status})"
+                if msg:
+                    detail += f": {msg}"
+                search_lbl = "search=on" if use_search else "search=off"
+                last_error = f"[{model} | {search_lbl}] {detail}"
 
-        reason, msg = _extract_error_detail(resp)
-        detail = f"HTTP {resp.status_code}"
-        if reason:
-            detail += f" ({reason})"
-        if msg:
-            detail += f": {msg}"
-        last_error = f"[{model}] {detail}"
+                # Neplatný API klíč -> okamžitě skonči
+                if _is_invalid_api_key_error(code, status, msg):
+                    raise RuntimeError(
+                        "Gemini API odmítlo klíč (HTTP 401/403). "
+                        f"Ověř GEMINI_API_KEY v Google AI Studio. Detail: {last_error}"
+                    ) from None
 
-        if resp.status_code in (401, 403) or (
-            resp.status_code == 400 and reason == "API_KEY_INVALID"
-        ):
-            raise RuntimeError(
-                "Gemini API odmítlo klíč (HTTP 401/403). "
-                f"Ověř GEMINI_API_KEY v Google AI Studio. Detail: {last_error}"
-            )
+                # Bez vyhledávání je 403 skutečná chyba oprávnění klíče/projektu
+                if code == 403 and not use_search:
+                    raise RuntimeError(
+                        "Gemini API odmítlo přístup (HTTP 403). "
+                        f"Ověř oprávnění GEMINI_API_KEY. Detail: {last_error}"
+                    ) from None
 
-        if resp.status_code in (429, 503):
-            time.sleep(1.5)
-            continue
+                # Model neexistuje (404 / NOT_FOUND) -> přeskoč jej i v záložním průchodu
+                if code == 404 or "NOT_FOUND" in status:
+                    missing_models.add(model)
+                    continue
+
+                # Limit / kvóta (429 / RESOURCE_EXHAUSTED) nebo dočasná nedostupnost (503) -> další model
+                if code in (429, 503) or "RESOURCE_EXHAUSTED" in status:
+                    time.sleep(0.8)
+                    continue
+
+                # Chyba oprávnění/nepodporovaného nástroje při Google Search (403/400) -> zkus další model / průchod bez search
+                if use_search and code in (400, 403):
+                    continue
+
+                # Jakákoli jiná neočekávaná chyba modelu -> zkus další model v pořadí
+                continue
 
     raise RuntimeError(f"Volání Gemini API selhalo: {last_error}")
 
@@ -2436,6 +2729,7 @@ def run_quick_radar(
     res = call_gemini_flash(
         api_key=api_key,
         user_prompt=prompt,
+        enable_google_search=False,
         timeout=timeout,
         temperature=0.2,
         max_output_tokens=8192,
@@ -2456,22 +2750,53 @@ def run_detailed_fundamental(
     quarterly: dict[str, Any] | None = None,
     timeout: int = 100,
 ) -> dict[str, Any]:
-    """Stáhne tvrdá data + historii 6 Earnings (PEAD) + kvartální výkazy + živé RSS pro 1 akcii."""
-    hard_metrics = metrics if metrics is not None else fetch_ticker_hard_metrics(ticker)
-    pead_data = pead if pead is not None else fetch_earnings_pead_history(ticker)
-    quarterly_data = quarterly if quarterly is not None else fetch_quarterly_metrics_history(ticker)
-    rss_bundle = fetch_detailed_ticker_rss(ticker)
-    prompt = build_detailed_fundamental_prompt(ticker, rss_bundle, hard_metrics, pead_data, quarterly_data)
+    """Stáhne tvrdá data + historii 6 Earnings (PEAD) + kvartální výkazy + živé RSS a spustí Gemini s Google Search."""
+    norm = normalize_stock_ticker(ticker)
+    if is_private_ticker(norm):
+        # Pro neveřejné pre-IPO firmy (SPCX, ANT) nikdy nestahujeme burzovní metriky z yfinance
+        hard_metrics = _empty_metric_record(norm, is_private=True)
+        pead_data: dict[str, Any] = {
+            "ticker": norm,
+            "is_private": True,
+            "rows": [],
+            "avg_abs_day1_pct": None,
+            "avg_abs_day1_display": "—",
+            "note": "Neveřejná firma bez burzovních výkazů a historie obchodování.",
+        }
+        quarterly_data: dict[str, Any] = {
+            "ticker": norm,
+            "is_private": True,
+            "rows": [],
+            "note": "Neveřejná firma bez burzovních čtvrtletních výkazů.",
+        }
+    else:
+        hard_metrics = metrics if metrics is not None else fetch_ticker_hard_metrics(norm)
+        pead_data = pead if pead is not None else fetch_earnings_pead_history(norm)
+        quarterly_data = quarterly if quarterly is not None else fetch_quarterly_metrics_history(norm)
+
+    rss_bundle = fetch_detailed_ticker_rss(norm)
+    prompt = build_detailed_fundamental_prompt(norm, rss_bundle, hard_metrics, pead_data, quarterly_data)
     res = call_gemini_flash(
         api_key=api_key,
         user_prompt=prompt,
+        enable_google_search=True,
         timeout=timeout,
         temperature=0.2,
         max_output_tokens=8192,
     )
-    res["sources"] = rss_bundle["sources"]
+
+    # Sloučení RSS zdrojů a případných ověřených webových zdrojů z Google Search Grounding
+    merged_sources: list[dict[str, str]] = []
+    seen_uris: set[str] = set()
+    for src in (res.get("web_sources") or []) + (rss_bundle.get("sources") or []):
+        uri = str(src.get("uri") or "").strip()
+        if uri and uri not in seen_uris:
+            seen_uris.add(uri)
+            merged_sources.append({"title": str(src.get("title") or "Zdroj"), "uri": uri})
+
+    res["sources"] = merged_sources
     res["rss_count"] = rss_bundle["total_articles"]
-    res["grounded"] = rss_bundle["total_articles"] > 0
+    res["grounded"] = bool(res.get("google_search_active") or rss_bundle["total_articles"] > 0)
     res["metrics"] = hard_metrics
     res["pead"] = pead_data
     res["quarterly"] = quarterly_data
