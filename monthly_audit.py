@@ -48,7 +48,6 @@ from fundamental_agent import (
     fetch_watchlist_hard_metrics,
     fmt_pct_cs,
     fmt_pe_cs,
-    is_private_ticker,
     normalize_stock_ticker,
     split_telegram_messages,
 )
@@ -329,7 +328,7 @@ def _resolve_stock_52w_pct(
     metrics_map: dict[str, dict[str, Any]],
 ) -> float | None:
     norm = normalize_stock_ticker(raw_ticker)
-    if not norm or is_private_ticker(norm):
+    if not norm:
         return None
     # GOOGL -> GOOG ve watchlistu
     lookup_keys = [norm]
@@ -434,11 +433,11 @@ def build_monthly_audit_html(
             )
 
     # ------------------------------------------------------------------
-    # 3. AKUMULAČNÍ RADAR (Top 6 nejhlubších slev z watchlistu)
+    # 3. AKUMULAČNÍ RADAR (Top 6 nejhlubších slev z watchlistu — všech 19 firem)
     # ------------------------------------------------------------------
     radar_candidates: list[dict[str, Any]] = []
     for ticker, name, _, _, ysym in WATCHLIST_SPECS:
-        if ysym is None or is_private_ticker(ticker):
+        if ysym is None:
             continue
         m = metrics_map.get(ticker) or {}
         from_high = safe_opt_float(m.get("pct_from_52w_high"))
@@ -470,14 +469,12 @@ def build_monthly_audit_html(
         sec3_lines.append("• Data pro 52T High nebyla dočasně dostupná.")
 
     # ------------------------------------------------------------------
-    # 4. KALENDÁŘ EARNINGS NA TENTO MĚSÍC
+    # 4. KALENDÁŘ EARNINGS NA TENTO MĚSÍC (všech 19 firem)
     # ------------------------------------------------------------------
     cur_year = now_local.year
     cur_month = now_local.month
     month_earnings: list[tuple[date, str, str]] = []
     for ticker, name, _ in WATCHLIST:
-        if is_private_ticker(ticker):
-            continue
         m = metrics_map.get(ticker) or {}
         ern_dt = m.get("next_earnings_date")
         if isinstance(ern_dt, date) and ern_dt.year == cur_year and ern_dt.month == cur_month:

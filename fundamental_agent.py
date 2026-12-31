@@ -8,11 +8,13 @@ nutnosti placeného API tarifu (100% zdarma).
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import escape as html_escape
 from html import unescape as html_unescape
+import json
 import math
 import os
 import re
@@ -128,9 +130,9 @@ WATCHLIST_SPECS: list[tuple[str, str, str, str, str | None]] = [
     (
         "SPCX",
         "SpaceX (včetně xAI)",
-        "SpaceX včetně xAI — NIKDY nezaměňovat se SPAC ETF (The SPAC and New Issue ETF)!",
-        '("SpaceX" OR "xAI" OR "Starlink") (IPO OR valuation OR revenue OR Starship OR funding OR merger OR lockup)',
-        None,  # Záměrně None: Yahoo symbol SPCX patří nesouvisejícímu SPAC ETF!
+        "SpaceX (NASDAQ: SPCX, včetně Starlink a xAI — od 2026 veřejně obchodovaná)",
+        '"SpaceX" OR "SPCX" OR "Starlink" OR "xAI" earnings OR revenue OR valuation OR Starship',
+        "SPCX",
     ),
     (
         "TSLA",
@@ -142,9 +144,9 @@ WATCHLIST_SPECS: list[tuple[str, str, str, str, str | None]] = [
     (
         "ANT",
         "Anthropic",
-        "Anthropic PBC (AI společnost, tvůrce modelů Claude)",
-        '"Anthropic" ("Claude" OR IPO OR valuation OR revenue OR funding OR lockup OR Amazon OR Google)',
-        None,  # Záměrně None: neveřejná firma bez burzovních výkazů
+        "Anthropic PBC (NASDAQ: ANT, tvůrce modelů Claude — od 2026 veřejně obchodovaná)",
+        '"Anthropic" OR "ANT" ("Claude" OR earnings OR revenue OR valuation OR AWS OR Google)',
+        "ANT",
     ),
     (
         "AMZN",
@@ -191,8 +193,8 @@ WATCHLIST_MAP: dict[str, tuple[str, str, str, str | None]] = {
     t: (name, note, gq, ysym) for t, name, note, gq, ysym in WATCHLIST_SPECS
 }
 
-# Neveřejné / nově IPO firmy bez standardních burzovních výkazů na Yahoo Finance
-PRIVATE_TICKERS: set[str] = {"SPCX", "ANT"}
+# Všech 19 firem ve watchlistu je od roku 2026 veřejně obchodovaných (včetně SPCX a ANT na NASDAQ)
+PRIVATE_TICKERS: set[str] = set()
 IPO_LOCKUP_TICKERS: set[str] = {"SPCX", "ANT"}
 
 # Makro dotazy pro živé RSS (Yahoo Finance indexy + Google News)
@@ -248,13 +250,79 @@ DEFAULT_YF_CACHE_TTL = 3600
 # POMOCNÉ FUNKCE — NORMALIZACE, ČASOVÉ ZÓNY A ČESKÉ FORMÁTOVÁNÍ
 # ==============================================================================
 def normalize_stock_ticker(raw_ticker: str) -> str:
-    """Normalizuje ticker z obchodního účtu (např. tokenizovaný prefix 'xASML' -> 'ASML')."""
+    """Normalizuje ticker z obchodního účtu (např. tokenizovaný prefix 'xASML'/'XASML' -> 'ASML', 'xGOOGL' -> 'GOOG')."""
     t = str(raw_ticker or "").strip()
     if not t:
         return ""
     if len(t) > 1 and t[0] == "x" and t[1:].upper() == t[1:]:
-        return t[1:].upper()
-    return t.upper()
+        cand = t[1:].upper()
+        return "GOOG" if cand == "GOOGL" else cand
+    up = t.upper()
+    if len(up) > 1 and up[0] == "X":
+        stripped = up[1:]
+        if stripped in WATCHLIST_MAP:
+            return stripped
+        if stripped == "GOOGL":
+            return "GOOG"
+    return up
+
+
+def ticker_to_okx_symbol(ticker: str) -> str:
+    """Převede burzovní ticker z watchlistu na zobrazovaný symbol pro OKX Rychlý nákup (např. NVDA -> xNVDA, GOOG -> xGOOGL)."""
+    norm = normalize_stock_ticker(ticker)
+    if not norm:
+        return ""
+    if norm == "GOOG":
+        return "xGOOGL"
+    return f"x{norm}"
+
+
+def guess_ticker_from_filename(filename: str) -> str | None:
+    """Zkusí automaticky rozpoznat ticker z názvu nahraného obrázku grafu (např. NVDA_12M.png, xGOOGL.jpg, spacex.png)."""
+    stem = os.path.splitext(os.path.basename(str(filename or "")))[0]
+    if not stem:
+        return None
+
+    tokens = [tok for tok in re.split(r"[^A-Za-z0-9]+", stem.upper()) if tok]
+    valid_tickers = set(WATCHLIST_MAP.keys())
+
+    # 1) Přesná shoda tokenu na ticker nebo xTICKER / XGOOGL / GOOGL
+    for tok in tokens:
+        if tok in valid_tickers:
+            return tok
+        if tok in ("GOOGL", "XGOOGL"):
+            return "GOOG"
+        if len(tok) > 1 and tok.startswith("X") and tok[1:] in valid_tickers:
+            return tok[1:]
+
+    # 2) Shoda podle názvu firmy v názvu souboru
+    low = stem.lower()
+    name_aliases: list[tuple[str, tuple[str, ...]]] = [
+        ("TSM", ("tsmc", "taiwan")),
+        ("MU", ("micron",)),
+        ("PLTR", ("palantir",)),
+        ("UNH", ("unitedhealth",)),
+        ("AVGO", ("broadcom",)),
+        ("GEV", ("vernova",)),
+        ("VRT", ("vertiv",)),
+        ("ASML", ("asml",)),
+        ("HOOD", ("robinhood",)),
+        ("ORCL", ("oracle",)),
+        ("SNDK", ("sandisk",)),
+        ("SPCX", ("spacex", "starlink")),
+        ("TSLA", ("tesla",)),
+        ("ANT", ("anthropic", "claude")),
+        ("AMZN", ("amazon",)),
+        ("META", ("meta", "facebook")),
+        ("GOOG", ("alphabet", "google")),
+        ("AAPL", ("apple",)),
+        ("NVDA", ("nvidia",)),
+    ]
+    for ticker, aliases in name_aliases:
+        if any(a in low for a in aliases):
+            return ticker
+
+    return None
 
 
 def is_private_ticker(ticker: str) -> bool:
@@ -2173,50 +2241,6 @@ def _format_rss_context_for_detail(
     return rss_lines
 
 
-def _build_pre_ipo_fundamental_prompt(
-    norm: str,
-    company_name: str,
-    identity: str,
-    rss_bundle: dict[str, Any] | None,
-) -> str:
-    """Speciální pre-IPO prompt pro neveřejné firmy (SPCX — SpaceX, ANT — Anthropic) bez yfinance dat."""
-    today = _today_iso_cs()
-    rss_lines = _format_rss_context_for_detail(norm, company_name, rss_bundle)
-
-    identity_guard = (
-        "KRITICKÁ POJISTKA: SPCX zde znamená VÝHRADNĚ soukromou společnost SpaceX (včetně Starlink a xAI). "
-        "NIKDY neuváděj data ani ceny burzovního fondu The SPAC and New Issue ETF (SPCX)!"
-        if norm == "SPCX"
-        else (
-            "KRITICKÁ POJISTKA: ANT zde znamená VÝHRADNĚ soukromou AI společnost Anthropic PBC (tvůrce modelů Claude). "
-            "NIKDY nezaměňuj s žádným burzovním tickerem!"
-            if norm == "ANT"
-            else f"KRITICKÁ POJISTKA: {norm} ({company_name}) je neveřejná pre-IPO společnost bez standardních burzovních výkazů."
-        )
-    )
-
-    return (
-        f"Dnešní datum: {today}.\n"
-        f"Vypracuj věcný, stručný pre-IPO fundamentální rozbor neveřejné společnosti: {identity}.\n"
-        f"{identity_guard}\n"
-        "Aktivně využij živé vyhledávání na webu (Google Search) pro nejčerstvější ověřené informace a doplň je o přiložené RSS titulky.\n"
-        "Pro tuto firmu záměrně NEJSOU použity žádné burzovní metriky z Yahoo Finance.\n"
-        + "\n".join(rss_lines)
-        + "\n\n"
-        "POŽADOVANÁ STRUKTURA VÝSTUPU (ČESKY, STRUČNĚ, KONKRÉTNĚ, BEZ OMÁČKY):\n\n"
-        f"## {norm} — {company_name} (Pre-IPO)\n\n"
-        "### a) Aktuální stav příprav IPO / SEC\n"
-        "- Konkrétní stav příprav vstupu na burzu (podání u SEC / S-1, případný spin-off, časový rámec, poradci/banky, lockup či přímé nabídky).\n\n"
-        "### b) Poslední známá valuace a příjmy\n"
-        "- Poslední známé investiční kolo nebo tender offer (valuace, hlavní investoři) a poslední reportované či důvěryhodně odhadované tržby / ARR, cashflow a kapitálová pozice.\n\n"
-        "### c) Klíčové milníky produktu a byznysu\n"
-        "- 3–5 konkrétních nedávných produktových, technologických, infrastrukturních nebo komerčních milníků a klíčových partnerství.\n\n"
-        "### d) Hlavní rizika\n"
-        "- 3–5 konkrétních fundamentálních rizik (kapitálová náročnost, konkurence, regulace, ředění / dilution, struktura řízení, exekuční rizika).\n\n"
-        "PŘIPOMÍNKA: Čistě česky, věcně, nic si nevymýšlej; ZÁKAZ technické analýzy a ZÁKAZ investičních doporučení typu „kup/prodej“."
-    )
-
-
 def build_detailed_fundamental_prompt(
     ticker: str,
     rss_bundle: dict[str, Any],
@@ -2234,10 +2258,6 @@ def build_detailed_fundamental_prompt(
         company_name = norm
         identity = f"{norm} (veřejně obchodovaná společnost)"
 
-    # Speciální pre-IPO režim pro neveřejné firmy (SPCX — SpaceX, ANT — Anthropic)
-    if is_private_ticker(norm) or (isinstance(metrics, dict) and metrics.get("is_private")):
-        return _build_pre_ipo_fundamental_prompt(norm, company_name, identity, rss_bundle)
-
     m = metrics if isinstance(metrics, dict) else {}
     days_ern = m.get("days_to_earnings")
     ern_warn = (
@@ -2247,6 +2267,11 @@ def build_detailed_fundamental_prompt(
     )
     ern_disp = str(m.get("earnings_display") or "—")
     avg_jump_disp = str((pead or {}).get("avg_abs_day1_display") or "—")
+    extra_ipo_note = (
+        " U nově zalistované akcie (IPO 2026) zohledni také případné lockup expirace, riziko ředění (dilution) a krátkou burzovní historii."
+        if norm in IPO_LOCKUP_TICKERS
+        else ""
+    )
 
     # Kompletní blok tvrdých metrik (ošetřený proti None / NaN)
     hard_lines: list[str] = [
@@ -2307,7 +2332,7 @@ def build_detailed_fundamental_prompt(
         "- Přesné datum nejbližších výsledků a odpočet dnů (pokud do 14 dní, výrazně na riziko upozorni), "
         "co trh sleduje a jaký je historický průměrný skok v Den +1 (PEAD) — čistě statisticky, bez TA.\n\n"
         "### d) Hlavní fundamentální rizika / red flags\n"
-        "- 3–5 konkrétních fundamentálních rizik (konkurence, koncentrace zákazníků, tlak na marže, zadlužení, regulace, exekuce, riziko Earnings).\n\n"
+        f"- 3–5 konkrétních fundamentálních rizik (konkurence, koncentrace zákazníků, tlak na marže, zadlužení, regulace, exekuce, riziko Earnings).{extra_ipo_note}\n\n"
         "### e) Verdikt k fundamentu vs. číslům\n"
         "- 2–3 věcné věty shrnující poměr mezi silou fundamentu, tvrdými čísly a hlavními riziky (přísně BEZ investičních doporučení typu „kup/prodej“).\n\n"
         "PŘIPOMÍNKA: ZÁKAZ technické analýzy a ZÁKAZ rad kup/prodej."
@@ -2750,29 +2775,11 @@ def run_detailed_fundamental(
     quarterly: dict[str, Any] | None = None,
     timeout: int = 100,
 ) -> dict[str, Any]:
-    """Stáhne tvrdá data + historii 6 Earnings (PEAD) + kvartální výkazy + živé RSS a spustí Gemini s Google Search."""
+    """Stáhne tvrdá data + historii Earnings (PEAD) + kvartální výkazy + živé RSS a spustí Gemini s Google Search."""
     norm = normalize_stock_ticker(ticker)
-    if is_private_ticker(norm):
-        # Pro neveřejné pre-IPO firmy (SPCX, ANT) nikdy nestahujeme burzovní metriky z yfinance
-        hard_metrics = _empty_metric_record(norm, is_private=True)
-        pead_data: dict[str, Any] = {
-            "ticker": norm,
-            "is_private": True,
-            "rows": [],
-            "avg_abs_day1_pct": None,
-            "avg_abs_day1_display": "—",
-            "note": "Neveřejná firma bez burzovních výkazů a historie obchodování.",
-        }
-        quarterly_data: dict[str, Any] = {
-            "ticker": norm,
-            "is_private": True,
-            "rows": [],
-            "note": "Neveřejná firma bez burzovních čtvrtletních výkazů.",
-        }
-    else:
-        hard_metrics = metrics if metrics is not None else fetch_ticker_hard_metrics(norm)
-        pead_data = pead if pead is not None else fetch_earnings_pead_history(norm)
-        quarterly_data = quarterly if quarterly is not None else fetch_quarterly_metrics_history(norm)
+    hard_metrics = metrics if metrics is not None else fetch_ticker_hard_metrics(norm)
+    pead_data = pead if pead is not None else fetch_earnings_pead_history(norm)
+    quarterly_data = quarterly if quarterly is not None else fetch_quarterly_metrics_history(norm)
 
     rss_bundle = fetch_detailed_ticker_rss(norm)
     prompt = build_detailed_fundamental_prompt(norm, rss_bundle, hard_metrics, pead_data, quarterly_data)
@@ -2800,6 +2807,375 @@ def run_detailed_fundamental(
     res["metrics"] = hard_metrics
     res["pead"] = pead_data
     res["quarterly"] = quarterly_data
+    return res
+
+
+# ==============================================================================
+# MĚSÍČNÍ AKUMULAČNÍ PLÁN Z GRAFŮ (12M + MONTHLY TA + YFINANCE TEST PŘEŽITÍ)
+# ==============================================================================
+MONTHLY_PLAN_SYSTEM_INSTRUCTION = """Jsi disciplinovaný analytik pro dlouhodobou 3+ letou bear-market akumulaci kvalitních akcií (bez tradingu).
+Dodržuj BEZ VÝJIMKY tato pravidla:
+1. Piš VÝHRADNĚ česky, věcně, stručně a bez omáčky.
+2. STRATEGIE (3+ letá bear-market akumulace):
+   - CÍL: Vyhledat akcie v hlubokém bear-market drawdownu, které TEĎ NEMAJÍ TA palivo k okamžitému breakoutu nahoru, ale mají silný fundament pro přežití další dekády (žádné SL/TP, žádné Weekly PA, žádný krátkodobý trading).
+   - ANTI-BREAKOUT PRAVIDLO: Akcie blízko ATH, nad Monthly VAH nebo v čerstvém breakoutu nahoru AUTOMATICKY vyřaď jako 🔴 Mimo slevu.
+3. BAREVNÁ LEGENDA GRAFŮ Z CHARTEE.IO (12M + Monthly):
+   - Modrá čára = Yearly S/R (12M)
+   - Zelená čára = Monthly S/R
+   - Oranžová čára = HTF likvidita (swing high/low)
+   - Oranžový obdélník = Yearly/Monthly FVG
+   - Volume Profile (pokud je na grafu) = Monthly VAL / VAH
+   - ABC korekce s cenou (pokud je na grafu) = hloubka korekční struktury
+4. KLÍČOVÉ KRITÉRIUM VÝBĚRU:
+   - Jak hluboko je akcie v bear marketu a jak blízko je k HTF magnetům (oranžová likvidita, oranžový FVG, Monthly VAL, modrá/zelená HTF S/R pod cenou).
+   - V kombinaci s přiloženými tvrdými daty z yfinance (vzdálenost od 52T High, Fwd P/E, FCF, Hotovost vs. Dluh, hrubá/provozní marže) jako testem přežití proti Value Trapu.
+5. Nikdy si nevymýšlej čísla, která chybí („—“). Žádné SL/TP, žádné Weekly PA, žádné obecné fráze.
+"""
+
+
+def call_gemini_flash_multimodal(
+    api_key: str,
+    user_prompt: str,
+    images: list[dict[str, Any]],
+    *,
+    system_instruction: str = MONTHLY_PLAN_SYSTEM_INSTRUCTION,
+    models: tuple[str, ...] | None = None,
+    timeout: int = 120,
+    temperature: float = 0.2,
+    max_output_tokens: int = 8192,
+) -> dict[str, Any]:
+    """Zavolá Gemini Flash s obrázky grafů přes oficiální SDK google-genai (s REST fallbackem a fallbackem modelů)."""
+    key = str(api_key or "").strip()
+    if not key:
+        raise RuntimeError("Chybí GEMINI_API_KEY.")
+
+    env_model = str(os.environ.get("GEMINI_MODEL", "") or "").strip()
+    model_list: list[str] = []
+    if env_model:
+        model_list.append(env_model)
+    for m in models or DEFAULT_FLASH_MODELS:
+        if m not in model_list:
+            model_list.append(m)
+
+    use_sdk = google_genai is not None and genai_types is not None
+    client = google_genai.Client(api_key=key) if use_sdk else None
+    endpoint_tag = "google-genai-sdk" if use_sdk else "generativelanguage-v1beta"
+    last_error = "Neznámá chyba Gemini API."
+
+    for model in model_list:
+        try:
+            if use_sdk and client is not None:
+                contents: list[Any] = [user_prompt]
+                for img in images:
+                    lbl = str(img.get("label") or "Graf")
+                    mime = str(img.get("mime_type") or "image/png")
+                    raw_bytes = img.get("data")
+                    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                        continue
+                    contents.append(f"\n[GRAF: {lbl}]")
+                    contents.append(
+                        genai_types.Part.from_bytes(
+                            data=bytes(raw_bytes),
+                            mime_type=mime,
+                        )
+                    )
+                config = genai_types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                )
+                response = client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+                text, _ = _extract_sdk_response_text_and_sources(response)
+            else:
+                parts: list[dict[str, Any]] = [{"text": user_prompt}]
+                for img in images:
+                    lbl = str(img.get("label") or "Graf")
+                    mime = str(img.get("mime_type") or "image/png")
+                    raw_bytes = img.get("data")
+                    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                        continue
+                    parts.append({"text": f"\n[GRAF: {lbl}]"})
+                    parts.append(
+                        {
+                            "inlineData": {
+                                "mimeType": mime,
+                                "data": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
+                            }
+                        }
+                    )
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_instruction}]},
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": {
+                        "temperature": temperature,
+                        "maxOutputTokens": max_output_tokens,
+                    },
+                }
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": key,
+                }
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+                if resp.status_code != 200:
+                    reason, msg = _extract_error_detail(resp)
+                    err = RuntimeError(msg or f"HTTP {resp.status_code}")
+                    setattr(err, "code", resp.status_code)
+                    setattr(err, "status", reason)
+                    setattr(err, "message", msg)
+                    raise err
+                text = _parse_gemini_text(resp.json())
+
+            return {
+                "text": text,
+                "model": model,
+                "endpoint": endpoint_tag,
+                "generated_at": datetime.now(timezone.utc),
+            }
+        except requests.RequestException as exc:
+            last_error = f"[{model}] Chyba síťového připojení ke Gemini API ({type(exc).__name__})."
+            continue
+        except Exception as exc:
+            code, status, msg = _classify_gemini_exception(exc)
+            detail = f"HTTP {code}" if code is not None else type(exc).__name__
+            if status:
+                detail += f" ({status})"
+            if msg:
+                detail += f": {msg}"
+            last_error = f"[{model}] {detail}"
+
+            if _is_invalid_api_key_error(code, status, msg) or code == 403:
+                raise RuntimeError(
+                    "Gemini API odmítlo klíč nebo přístup (HTTP 401/403). "
+                    f"Ověř GEMINI_API_KEY. Detail: {last_error}"
+                ) from None
+
+            if code in (429, 503) or "RESOURCE_EXHAUSTED" in status:
+                time.sleep(0.8)
+                continue
+            if code == 404 or "NOT_FOUND" in status:
+                continue
+            continue
+
+    raise RuntimeError(f"Multimodální volání Gemini API selhalo: {last_error}")
+
+
+def build_monthly_plan_prompt(
+    tickers: list[str],
+    metrics_by_ticker: dict[str, dict[str, Any]],
+    *,
+    weekly_budget_eur: float = 20.0,
+    target_month: str = "",
+) -> str:
+    """Sestaví prompt pro měsíční vyhodnocení 12M + Monthly grafů v kombinaci s yfinance tvrdými daty."""
+    today = _today_iso_cs()
+    month_s = target_month or datetime.now(timezone.utc).strftime("%Y-%m")
+    budget_s = f"{weekly_budget_eur:.0f}" if abs(weekly_budget_eur - round(weekly_budget_eur)) < 1e-6 else f"{weekly_budget_eur:.2f}"
+
+    metric_lines: list[str] = ["=== TVRDÁ DATA Z YFINANCE (TEST PŘEŽITÍ PROTI VALUE TRAPU) ==="]
+    for ticker in tickers:
+        norm = normalize_stock_ticker(ticker)
+        name = WATCHLIST_MAP[norm][0] if norm in WATCHLIST_MAP else norm
+        m = metrics_by_ticker.get(norm) or {}
+        metric_lines.append(
+            f"- {norm} ({name}): "
+            f"Cena={fmt_usd_price_cs(m.get('price'))} | "
+            f"Od 52T High={fmt_pct_cs(m.get('pct_from_52w_high'), signed=True)} | "
+            f"Fwd P/E={fmt_pe_cs(m.get('forward_pe'))} | "
+            f"Trl P/E={fmt_pe_cs(m.get('trailing_pe'))} | "
+            f"Tržby YoY={fmt_pct_cs(m.get('revenue_growth_yoy'), signed=True)} | "
+            f"Marže Hrubá/Prov.={fmt_pct_cs(m.get('gross_margin'))} / {fmt_pct_cs(m.get('operating_margin'))} | "
+            f"FCF={fmt_usd_billions_cs(m.get('free_cash_flow'))} | "
+            f"Hotovost/Dluh={_format_cash_debt_with_ratio_cs(m.get('total_cash'), m.get('total_debt'))} | "
+            f"Další Earnings={m.get('earnings_display', '—')}"
+        )
+
+    return (
+        f"Dnešní datum: {today}. Cílový měsíc akumulačního plánu: {month_s}.\n"
+        f"Týdenní rozpočet pro pondělní ruční Rychlý nákup na OKX: {budget_s} EUR (1 akcie každé pondělí).\n"
+        f"Nahrané firmy k vyhodnocení ({len(tickers)}): {', '.join(tickers)}.\n\n"
+        + "\n".join(metric_lines)
+        + "\n\n"
+        "V přiložených obrázcích máš 12M / Monthly grafy z Chartee.io pro výše uvedené tickery.\n"
+        "ÚKOL:\n"
+        "1. Vyhodnoť KAŽDOU nahranou firmu podle 3+ leté bear-market akumulační strategie (hloubka bear-market drawdownu + blízkost HTF magnetů: oranžová likvidita, oranžový FVG, Monthly VAL, modrá/zelená HTF S/R + test přežití z yfinance; aplikuj Anti-Breakout pravidlo).\n"
+        "2. Každé nahrané firmě přiřaď právě jeden status: `🟢 Plná sleva`, `🟡 Částečná sleva` nebo `🔴 Mimo slevu` + 1 stručnou věcnou větu (kombinující graf a tvrdá čísla).\n"
+        "3. Sestav **návrh pořadí 4–5 pondělních nákupů** pro měsíc "
+        f"{month_s} (vždy 1 akcie týdně za {budget_s} EUR; vybírej primárně z `🟢 Plná sleva`, případně doplň `🟡 Částečná sleva`; firmy `🔴 Mimo slevu` do nákupního plánu nezařazuj, pokud existují lepší kandidáti).\n\n"
+        "POŽADOVANÝ FORMÁT VÝSTUPU:\n"
+        "### Hodnocení nahraných firem\n"
+        "- [STATUS] **TICKER (Název)** — 1 stručná věcná věta (HTF magnety/bear struktura + test přežití).\n\n"
+        f"### Návrh pořadí pondělních nákupů ({month_s}, {budget_s} EUR / týden)\n"
+        "1. **TICKER** (`STATUS`) — 1řádkový konkrétní důvod nákupu.\n"
+        "2. ...\n\n"
+        "Na úplný konec odpovědi přidej PŘESNĚ tento validní JSON blok (bez komentářů uvnitř JSON) pro automatické načtení do editoru:\n"
+        "```json\n"
+        "{\n"
+        '  "evaluations": [\n'
+        '    {"ticker": "NVDA", "status": "🟢 Plná sleva", "reason": "1řádkové shrnutí"}\n'
+        "  ],\n"
+        '  "picks": [\n'
+        '    {"ticker": "NVDA", "status": "🟢 Plná sleva", "reason": "1řádkový důvod pro pondělní rozkaz"}\n'
+        "  ]\n"
+        "}\n"
+        "```"
+    )
+
+
+def _normalize_discount_status(raw: str) -> str:
+    s = str(raw or "").strip()
+    low = s.lower()
+    if "🟢" in s or "plná" in low or "plna" in low:
+        return "🟢 Plná sleva"
+    if "🟡" in s or "částečn" in low or "castecn" in low:
+        return "🟡 Částečná sleva"
+    if "🔴" in s or "mimo" in low or "vyřad" in low:
+        return "🔴 Mimo slevu"
+    return "🟡 Částečná sleva"
+
+
+def parse_monthly_plan_response(
+    raw_text: str,
+    allowed_tickers: list[str],
+) -> tuple[str, list[dict[str, str]], list[dict[str, str]]]:
+    """Oddělí čistý Markdown text od závěrečného JSON bloku a vrátí (clean_md, evaluations, picks)."""
+    text = str(raw_text or "").strip()
+    allowed_norm = [normalize_stock_ticker(t) for t in allowed_tickers if normalize_stock_ticker(t)]
+    allowed_set = set(allowed_norm)
+
+    parsed_obj: dict[str, Any] = {}
+    clean_md = text
+
+    json_matches = list(re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE))
+    if json_matches:
+        last_match = json_matches[-1]
+        try:
+            cand = json.loads(last_match.group(1))
+            if isinstance(cand, dict):
+                parsed_obj = cand
+                clean_md = (text[: last_match.start()] + text[last_match.end() :]).strip()
+        except Exception:
+            parsed_obj = {}
+
+    evaluations: list[dict[str, str]] = []
+    for item in parsed_obj.get("evaluations") or []:
+        if not isinstance(item, dict):
+            continue
+        t = normalize_stock_ticker(str(item.get("ticker", "")))
+        if not t:
+            continue
+        evaluations.append(
+            {
+                "ticker": t,
+                "status": _normalize_discount_status(str(item.get("status", ""))),
+                "reason": str(item.get("reason", "") or "").strip(),
+            }
+        )
+
+    picks: list[dict[str, str]] = []
+    for item in parsed_obj.get("picks") or []:
+        if not isinstance(item, dict):
+            continue
+        t = normalize_stock_ticker(str(item.get("ticker", "")))
+        if not t or (allowed_set and t not in allowed_set and t not in WATCHLIST_MAP):
+            continue
+        picks.append(
+            {
+                "ticker": t,
+                "okx_symbol": ticker_to_okx_symbol(t),
+                "status": _normalize_discount_status(str(item.get("status", ""))),
+                "reason": str(item.get("reason", "") or "").strip(),
+            }
+        )
+        if len(picks) >= 5:
+            break
+
+    # Záložní sestavení picks z evaluations, kdyby JSON obsahoval jen evaluations
+    if not picks and evaluations:
+        ranked = sorted(
+            evaluations,
+            key=lambda e: 0 if "🟢" in e["status"] else (1 if "🟡" in e["status"] else 2),
+        )
+        for ev in ranked:
+            if "🔴" in ev["status"]:
+                continue
+            picks.append(
+                {
+                    "ticker": ev["ticker"],
+                    "okx_symbol": ticker_to_okx_symbol(ev["ticker"]),
+                    "status": ev["status"],
+                    "reason": ev["reason"],
+                }
+            )
+            if len(picks) >= 5:
+                break
+
+    return clean_md, evaluations, picks
+
+
+def run_monthly_accumulation_plan(
+    api_key: str,
+    charts_by_ticker: dict[str, list[dict[str, Any]]],
+    *,
+    metrics_by_ticker: dict[str, dict[str, Any]] | None = None,
+    weekly_budget_eur: float = 20.0,
+    target_month: str = "",
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Vyhodnotí nahrané 12M/Monthly grafy + tvrdá data z yfinance a sestaví měsíční akumulační plán."""
+    tickers: list[str] = []
+    flat_images: list[dict[str, Any]] = []
+
+    for raw_t, imgs in charts_by_ticker.items():
+        norm = normalize_stock_ticker(raw_t)
+        if not norm or not imgs:
+            continue
+        if norm not in tickers:
+            tickers.append(norm)
+        for idx, img in enumerate(imgs, start=1):
+            fname = str(img.get("name") or f"graf_{idx}")
+            flat_images.append(
+                {
+                    "label": f"{norm} — {fname}",
+                    "mime_type": str(img.get("mime_type") or "image/png"),
+                    "data": img.get("data"),
+                }
+            )
+
+    if not tickers or not flat_images:
+        raise RuntimeError("Nebyl nahrán žádný graf k vyhodnocení.")
+
+    metrics_map: dict[str, dict[str, Any]] = dict(metrics_by_ticker or {})
+    for t in tickers:
+        if t not in metrics_map:
+            metrics_map[t] = fetch_ticker_hard_metrics(t)
+
+    prompt = build_monthly_plan_prompt(
+        tickers,
+        metrics_map,
+        weekly_budget_eur=weekly_budget_eur,
+        target_month=target_month,
+    )
+    res = call_gemini_flash_multimodal(
+        api_key=api_key,
+        user_prompt=prompt,
+        images=flat_images,
+        system_instruction=MONTHLY_PLAN_SYSTEM_INSTRUCTION,
+        timeout=timeout,
+        temperature=0.2,
+        max_output_tokens=8192,
+    )
+    clean_md, evaluations, picks = parse_monthly_plan_response(res["text"], tickers)
+    res["text"] = clean_md
+    res["evaluations"] = evaluations
+    res["picks"] = picks
+    res["tickers"] = tickers
+    res["weekly_budget_eur"] = weekly_budget_eur
+    res["target_month"] = target_month or datetime.now(timezone.utc).strftime("%Y-%m")
     return res
 
 
@@ -3063,7 +3439,7 @@ def collect_daily_move_alerts(
     allow_stale_session: bool = False,
     timeout_total: float = 40.0,
 ) -> list[dict[str, Any]]:
-    """SPOUŠTĚČ 2: Silný/slabý Daily Close (>= +5,0 % nebo <= -5,0 %) u 17 veřejných tickerů."""
+    """SPOUŠTĚČ 2: Silný/slabý Daily Close (>= +5,0 % nebo <= -5,0 %) u všech 19 veřejných tickerů."""
     today_us = _today_us_date()
     public_specs = [
         (t, name, y_sym)

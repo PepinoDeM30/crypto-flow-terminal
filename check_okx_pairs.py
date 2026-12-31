@@ -41,7 +41,6 @@ except ImportError:  # pragma: no cover
 
 from fundamental_agent import (
     WATCHLIST_SPECS,
-    is_private_ticker,
     split_telegram_messages,
 )
 
@@ -303,7 +302,7 @@ def run_diagnostics(send_telegram: bool = False) -> int:
     public_watchlist: list[tuple[str, str]] = [
         (ticker, name)
         for ticker, name, _, _, ysym in WATCHLIST_SPECS
-        if ysym is not None and not is_private_ticker(ticker)
+        if ysym is not None
     ]
 
     print("=" * 108)

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 from html import escape as html_escape
+import json
 import os
 import re
 import time
@@ -23,10 +24,12 @@ from fundamental_agent import (
     fmt_pct_cs,
     fmt_pe_cs,
     fmt_usd_billions_cs,
+    guess_ticker_from_filename,
     has_core_hard_metrics,
     is_hard_metrics_complete,
-    is_private_ticker,
     run_detailed_fundamental,
+    run_monthly_accumulation_plan,
+    ticker_to_okx_symbol,
 )
 
 # ==============================================================================
@@ -884,6 +887,118 @@ def get_gemini_api_key() -> str:
     return str(os.environ.get("GEMINI_API_KEY", "") or "").strip()
 
 
+MONTHLY_PLAN_PATH = "monthly_plan.json"
+DEFAULT_GITHUB_REPO = "PepinoDeM30/crypto-flow-terminal"
+DEFAULT_GITHUB_BRANCH = "main"
+DISCOUNT_STATUS_OPTIONS = ["🟢 Plná sleva", "🟡 Částečná sleva", "🔴 Mimo slevu"]
+
+
+def get_github_sync_config() -> tuple[str, str, str]:
+    token = get_secret_str("GITHUB_TOKEN") or str(os.environ.get("GITHUB_TOKEN", "") or "").strip()
+    repo = (
+        get_secret_str("GITHUB_REPO")
+        or str(os.environ.get("GITHUB_REPO", "") or "").strip()
+        or DEFAULT_GITHUB_REPO
+    )
+    branch = (
+        get_secret_str("GITHUB_BRANCH")
+        or str(os.environ.get("GITHUB_BRANCH", "") or "").strip()
+        or DEFAULT_GITHUB_BRANCH
+    )
+    return token, repo, branch
+
+
+def load_local_monthly_plan() -> dict | None:
+    try:
+        if not os.path.isfile(MONTHLY_PLAN_PATH):
+            return None
+        with open(MONTHLY_PLAN_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_monthly_plan_to_github(plan_json_str: str, target_month: str) -> tuple[bool, str]:
+    """Zapíše monthly_plan.json přímo do repozitáře přes GitHub Contents API, pokud je nastaven GITHUB_TOKEN."""
+    token, repo, branch = get_github_sync_config()
+    if not token:
+        return False, "NO_TOKEN"
+
+    api_url = f"https://api.github.com/repos/{repo}/contents/{MONTHLY_PLAN_PATH}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    existing_sha: str | None = None
+    try:
+        get_resp = requests.get(api_url, headers=headers, params={"ref": branch}, timeout=12)
+        if get_resp.status_code == 200:
+            existing_sha = str(get_resp.json().get("sha", "") or "") or None
+        elif get_resp.status_code not in (404,):
+            return False, f"GitHub GET HTTP {get_resp.status_code}"
+    except Exception as exc:
+        return False, f"Síťová chyba GitHub GET ({type(exc).__name__})"
+
+    payload: dict = {
+        "message": f"Update monthly accumulation plan ({target_month})",
+        "content": base64.b64encode(plan_json_str.encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    if existing_sha:
+        payload["sha"] = existing_sha
+
+    try:
+        put_resp = requests.put(api_url, headers=headers, json=payload, timeout=15)
+        if put_resp.status_code in (200, 201):
+            commit_sha = str((put_resp.json().get("commit") or {}).get("sha", "") or "")[:7]
+            return True, f"{repo}@{branch} ({commit_sha or 'OK'})"
+        try:
+            err_msg = str(put_resp.json().get("message", "") or put_resp.text[:140])
+        except Exception:
+            err_msg = put_resp.text[:140]
+        return False, f"GitHub PUT HTTP {put_resp.status_code}: {err_msg}"
+    except Exception as exc:
+        return False, f"Síťová chyba GitHub PUT ({type(exc).__name__})"
+
+
+def _build_month_choices() -> tuple[list[str], int]:
+    """Vrátí [aktuální měsíc, příští měsíc] ve formátu YYYY-MM a doporučený výchozí index."""
+    now_utc = datetime.now(timezone.utc)
+    cur_y, cur_m = now_utc.year, now_utc.month
+    nxt_y, nxt_m = (cur_y + 1, 1) if cur_m == 12 else (cur_y, cur_m + 1)
+    choices = [f"{cur_y:04d}-{cur_m:02d}", f"{nxt_y:04d}-{nxt_m:02d}"]
+    default_idx = 1 if now_utc.day >= 25 else 0
+    return choices, default_idx
+
+
+def _seed_plan_editor_state(picks: list[dict], *, target_month: str | None = None, budget_eur: float | None = None) -> None:
+    """Naplní 5 editovatelných týdenních slotů v session_state z AI návrhu nebo uloženého JSONu."""
+    if target_month:
+        st.session_state["mp_target_month"] = target_month
+    if budget_eur is not None:
+        try:
+            st.session_state["mp_weekly_budget"] = max(5, int(round(float(budget_eur))))
+        except Exception:
+            pass
+    valid_tickers = {t for t, _, _ in WATCHLIST}
+    for idx in range(5):
+        if idx < len(picks):
+            p = picks[idx]
+            raw_t = str(p.get("ticker", "") or "").strip().upper()
+            st.session_state[f"mp_pick_ticker_{idx}"] = raw_t if raw_t in valid_tickers else "— nevyužito —"
+            st.session_state[f"mp_pick_status_{idx}"] = (
+                p.get("status") if p.get("status") in DISCOUNT_STATUS_OPTIONS else DISCOUNT_STATUS_OPTIONS[0]
+            )
+            st.session_state[f"mp_pick_reason_{idx}"] = str(p.get("reason", "") or "")
+        else:
+            st.session_state[f"mp_pick_ticker_{idx}"] = "— nevyužito —"
+            st.session_state[f"mp_pick_status_{idx}"] = DISCOUNT_STATUS_OPTIONS[0]
+            st.session_state[f"mp_pick_reason_{idx}"] = ""
+
+
 def escape_st_markdown(text: str) -> str:
     """Escapuje znak $ tak, aby Streamlit nevykresloval dolarové částky jako LaTeX matematiku."""
     return re.sub(r"(?<!\\)\$", r"\\$", text or "")
@@ -998,6 +1113,8 @@ def _render_pead_chart(pead_rows: list[dict]) -> None:
     x_labels = [str(r.get("chart_label") or r.get("date_short") or r.get("date_display", "")) for r in chron]
     d1_vals = [r.get("day1_pct") for r in chron]
     w5_vals = [r.get("week_after_pct") for r in chron]
+    if not any(v is not None for v in d1_vals) and not any(v is not None for v in w5_vals):
+        return
     d1_colors = ["#22c55e" if (v is not None and v >= 0) else "#ef4444" for v in d1_vals]
 
     render_html(
@@ -1261,19 +1378,7 @@ def render_detail_hard_metrics_and_pead(
     pead: dict | None,
     quarterly: dict | None = None,
 ) -> None:
-    """Vykreslí přehled 6 tvrdých metrik, graf + tabulku 6 Earnings (PEAD) a kvartální vývoj metrik."""
-    if is_private_ticker(ticker) or (metrics and metrics.get("is_private")):
-        render_html(
-            """
-            <div class="empty-box" style="margin-top:0.55rem;">
-                <b>Neveřejná firma bez burzovních výkazů</b><br/>
-                Pro tento titul nejsou na Yahoo Finance veřejné finanční výkazy ani burzovní historie reakcí na earnings (PEAD).
-                Níže je aktuální živý RSS fundamentální rozbor včetně sledování IPO, valuace, lockup expirací a ředění.
-            </div>
-            """
-        )
-        return
-
+    """Vykreslí přehled 6 tvrdých metrik, graf + tabulku Earnings (PEAD) a kvartální vývoj metrik."""
     if metrics:
         days_ern = metrics.get("days_to_earnings")
         ern_is_soon = isinstance(days_ern, int) and 0 <= days_ern <= 14
@@ -2106,6 +2211,250 @@ else:
             </div>
             """
         )
+
+# ==============================================================================
+# 5. MĚSÍČNÍ AKUMULAČNÍ PLÁN (12M + MONTHLY TA + YFINANCE -> monthly_plan.json)
+# ==============================================================================
+watchlist_tickers_19 = [t for t, _, _ in WATCHLIST]
+watchlist_labels_19 = {t: f"{t} — {name}" for t, name, _ in WATCHLIST}
+
+with st.expander("🗓️ Měsíční akumulační plán (12M + Monthly TA)", expanded=False):
+    if not st.session_state.get("mp_initialized"):
+        existing_plan = load_local_monthly_plan()
+        if existing_plan and isinstance(existing_plan.get("picks"), list):
+            _seed_plan_editor_state(
+                existing_plan["picks"],
+                target_month=str(existing_plan.get("month", "") or ""),
+                budget_eur=existing_plan.get("weekly_budget_eur"),
+            )
+        st.session_state["mp_initialized"] = True
+
+    month_choices, default_month_idx = _build_month_choices()
+    cur_saved_month = str(st.session_state.get("mp_target_month", "") or "")
+    if cur_saved_month and cur_saved_month not in month_choices:
+        month_choices = [cur_saved_month] + month_choices
+    if "mp_target_month" not in st.session_state:
+        st.session_state["mp_target_month"] = month_choices[default_month_idx]
+    if "mp_weekly_budget" not in st.session_state:
+        st.session_state["mp_weekly_budget"] = 20
+
+    render_html(
+        """
+        <div class="ai-hint">
+            Nahraj 12M / Monthly grafy z Chartee.io (hromadně pro více firem nebo po jednotlivých tickerech).
+            AI vyhodnotí hloubku bear-market slevy, HTF magnety (oranžová likvidita, FVG, Monthly VAL) a test přežití z yfinance,
+            vyřadí akcie v breakoutu/u ATH a navrhne 4–5 pondělních nákupů pro Telegram bota.
+        </div>
+        """
+    )
+
+    col_m, col_b = st.columns(2)
+    with col_m:
+        mp_target_month = st.selectbox(
+            "Cílový měsíc",
+            options=month_choices,
+            key="mp_target_month",
+        )
+    with col_b:
+        mp_weekly_budget = st.number_input(
+            "Týdenní rozpočet (EUR)",
+            min_value=5,
+            max_value=10000,
+            step=5,
+            key="mp_weekly_budget",
+        )
+
+    mp_default_ticker = st.selectbox(
+        "Výchozí ticker pro nepojmenované obrázky (pokud název souboru neobsahuje ticker)",
+        options=watchlist_tickers_19,
+        format_func=lambda t: watchlist_labels_19.get(t, t),
+        key="mp_default_ticker_select",
+    )
+
+    uploaded_charts = st.file_uploader(
+        "Nahraj 12M / Monthly grafy (PNG, JPG — lze vybrat více souborů najednou)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="mp_chart_uploader",
+    )
+
+    charts_by_ticker: dict[str, list[dict]] = {}
+    if uploaded_charts:
+        render_html('<div class="ai-subhead">Přiřazení nahraných grafů k tickerům</div>')
+        for f_idx, up_file in enumerate(uploaded_charts):
+            fname = str(up_file.name or f"graf_{f_idx + 1}.png")
+            guessed = guess_ticker_from_filename(fname) or mp_default_ticker
+            sel_key = f"mp_file_ticker_{f_idx}_{fname}"
+            if sel_key not in st.session_state:
+                st.session_state[sel_key] = guessed
+
+            c_name, c_sel = st.columns([1.2, 1.0])
+            with c_name:
+                st.caption(f"🖼️ {fname}")
+            with c_sel:
+                assigned_t = st.selectbox(
+                    f"Ticker pro {fname}",
+                    options=watchlist_tickers_19,
+                    format_func=lambda t: watchlist_labels_19.get(t, t),
+                    key=sel_key,
+                    label_visibility="collapsed",
+                )
+
+            raw_bytes = up_file.getvalue()
+            mime_type = str(getattr(up_file, "type", "") or "").strip()
+            if not mime_type:
+                ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "png"
+                mime_type = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+            charts_by_ticker.setdefault(assigned_t, []).append(
+                {
+                    "name": fname,
+                    "mime_type": mime_type,
+                    "data": raw_bytes,
+                }
+            )
+
+        summary_chips = ", ".join(
+            f"{t} ({len(imgs)}×)" for t, imgs in charts_by_ticker.items()
+        )
+        st.caption(f"Připraveno k vyhodnocení: {len(charts_by_ticker)} firem — {summary_chips}")
+
+    if not gemini_api_key:
+        st.info("Pro AI vyhodnocení grafů je potřeba nastavit `GEMINI_API_KEY` v Secrets. Pořadí nákupů níže lze upravit a uložit i ručně.")
+    else:
+        if st.button(
+            "📊 Vyhodnotit slevy a sestavit měsíční plán",
+            key="btn_run_monthly_plan",
+            use_container_width=True,
+            disabled=not bool(charts_by_ticker),
+        ):
+            with st.spinner(f"Vyhodnocuji grafy a tvrdá data z yfinance pro {len(charts_by_ticker)} firem…"):
+                try:
+                    mp_metrics = {
+                        t: cached_ticker_hard_metrics(t) for t in charts_by_ticker.keys()
+                    }
+                    mp_res = run_monthly_accumulation_plan(
+                        gemini_api_key,
+                        charts_by_ticker,
+                        metrics_by_ticker=mp_metrics,
+                        weekly_budget_eur=float(mp_weekly_budget),
+                        target_month=mp_target_month,
+                    )
+                    st.session_state["mp_ai_result"] = mp_res
+                    st.session_state["mp_ai_error"] = None
+                    if mp_res.get("picks"):
+                        _seed_plan_editor_state(mp_res["picks"])
+                except Exception as exc:
+                    st.session_state["mp_ai_error"] = sanitize_err(str(exc))
+
+    mp_err = st.session_state.get("mp_ai_error")
+    if mp_err:
+        st.error(mp_err)
+
+    mp_ai_res = st.session_state.get("mp_ai_result")
+    if mp_ai_res:
+        render_html('<div class="ai-subhead">Vyhodnocení grafů a návrh měsíčního plánu (AI)</div>')
+        with st.container(border=True):
+            st.markdown(escape_st_markdown(mp_ai_res.get("text", "")))
+        mp_model = html_escape(str(mp_ai_res.get("model", "gemini-3.6-flash")))
+        render_html(
+            f'<div class="muted" style="font-size:0.72rem; margin-top:0.25rem; margin-bottom:0.5rem;">'
+            f"Model: {mp_model} • Režim: 12M + Monthly TA + yfinance</div>"
+        )
+
+    # Editor pořadí 1.–5. pondělního nákupu (ruční úprava před uložením)
+    render_html('<div class="ai-subhead">Pořadí pondělních nákupů (ruční úprava před uložením)</div>')
+    pick_ticker_options = ["— nevyužito —"] + watchlist_tickers_19
+
+    edited_picks: list[dict] = []
+    for slot_idx in range(5):
+        if f"mp_pick_ticker_{slot_idx}" not in st.session_state:
+            st.session_state[f"mp_pick_ticker_{slot_idx}"] = "— nevyužito —"
+        if f"mp_pick_status_{slot_idx}" not in st.session_state:
+            st.session_state[f"mp_pick_status_{slot_idx}"] = DISCOUNT_STATUS_OPTIONS[0]
+        if f"mp_pick_reason_{slot_idx}" not in st.session_state:
+            st.session_state[f"mp_pick_reason_{slot_idx}"] = ""
+
+        c_t, c_s = st.columns([1.05, 1.0])
+        with c_t:
+            sel_t = st.selectbox(
+                f"{slot_idx + 1}. pondělí — Akcie",
+                options=pick_ticker_options,
+                format_func=lambda t: watchlist_labels_19.get(t, t),
+                key=f"mp_pick_ticker_{slot_idx}",
+            )
+        with c_s:
+            sel_s = st.selectbox(
+                f"{slot_idx + 1}. pondělí — Stav slevy",
+                options=DISCOUNT_STATUS_OPTIONS,
+                key=f"mp_pick_status_{slot_idx}",
+            )
+
+        sel_r = st.text_input(
+            f"{slot_idx + 1}. pondělí — Krátký důvod",
+            key=f"mp_pick_reason_{slot_idx}",
+            placeholder="Např. Hluboká korekce u Monthly VAL + silné FCF",
+        )
+        if sel_t != "— nevyužito —":
+            edited_picks.append(
+                {
+                    "order": len(edited_picks) + 1,
+                    "ticker": sel_t,
+                    "okx_symbol": ticker_to_okx_symbol(sel_t),
+                    "status": sel_s,
+                    "reason": sel_r.strip() or "Vybráno dle měsíčního 12M/Monthly akumulačního plánu.",
+                }
+            )
+
+    if st.button("💾 Uložit měsíční plán", key="btn_save_monthly_plan", use_container_width=True):
+        if not edited_picks:
+            st.warning("Vyber alespoň jednu akcii v pořadí pondělních nákupů.")
+        else:
+            plan_payload = {
+                "month": mp_target_month,
+                "weekly_budget_eur": int(mp_weekly_budget),
+                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "picks": edited_picks,
+            }
+            plan_json_str = json.dumps(plan_payload, ensure_ascii=False, indent=2) + "\n"
+            st.session_state["mp_last_saved_json"] = plan_json_str
+            st.session_state["mp_last_saved_month"] = mp_target_month
+
+            local_ok = False
+            try:
+                with open(MONTHLY_PLAN_PATH, "w", encoding="utf-8") as fh:
+                    fh.write(plan_json_str)
+                local_ok = True
+            except Exception:
+                local_ok = False
+
+            gh_ok, gh_info = save_monthly_plan_to_github(plan_json_str, mp_target_month)
+            if gh_ok:
+                st.success(f"Měsíční plán uložen na GitHub ({gh_info}) i lokálně do `{MONTHLY_PLAN_PATH}`.")
+            elif gh_info == "NO_TOKEN":
+                if local_ok:
+                    st.success(f"Měsíční plán uložen lokálně do `{MONTHLY_PLAN_PATH}`.")
+                st.info(
+                    "Pro automatický zápis na GitHub z Streamlit Cloudu přidej `GITHUB_TOKEN` "
+                    "(a volitelně `GITHUB_REPO`) do Secrets. Zatím si JSON můžeš stáhnout nebo zkopírovat níže."
+                )
+            else:
+                if local_ok:
+                    st.warning(f"Uloženo lokálně do `{MONTHLY_PLAN_PATH}`, ale zápis na GitHub selhal ({gh_info}).")
+                else:
+                    st.warning(f"Zápis na GitHub selhal ({gh_info}). Zkopíruj nebo stáhni JSON níže.")
+
+    saved_json_preview = st.session_state.get("mp_last_saved_json")
+    if saved_json_preview:
+        st.download_button(
+            "⬇️ Stáhnout monthly_plan.json",
+            data=saved_json_preview.encode("utf-8"),
+            file_name="monthly_plan.json",
+            mime="application/json",
+            use_container_width=True,
+            key="btn_dl_monthly_plan",
+        )
+        if st.toggle("📄 Zobrazit / zkopírovat monthly_plan.json", value=False, key="mp_show_json_toggle"):
+            st.code(saved_json_preview, language="json")
 
 # ==============================================================================
 # 6. TRADING PNL — UZAVŘENÉ POZICE (ODDĚLENĚ OD CELKOVÉHO PORTFOLIA)
