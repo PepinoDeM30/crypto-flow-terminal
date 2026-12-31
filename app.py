@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 from html import escape as html_escape
+import importlib
 import json
 import os
 import re
@@ -12,6 +13,29 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+
+import fundamental_agent as _fa
+
+_REQUIRED_FA_EXPORTS = (
+    "WATCHLIST",
+    "build_selectable_tickers",
+    "count_populated_hard_metrics",
+    "fetch_earnings_pead_history",
+    "fetch_quarterly_metrics_history",
+    "fetch_ticker_hard_metrics",
+    "fmt_cash_vs_debt_cs",
+    "fmt_pct_cs",
+    "fmt_pe_cs",
+    "fmt_usd_billions_cs",
+    "guess_ticker_from_filename",
+    "has_core_hard_metrics",
+    "is_hard_metrics_complete",
+    "run_detailed_fundamental",
+    "run_monthly_accumulation_plan",
+    "ticker_to_okx_symbol",
+)
+if any(not hasattr(_fa, _name) for _name in _REQUIRED_FA_EXPORTS):
+    _fa = importlib.reload(_fa)
 
 from fundamental_agent import (
     WATCHLIST,
