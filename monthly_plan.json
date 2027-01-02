@@ -1,0 +1,42 @@
+{
+  "month": "2027-01",
+  "weekly_budget_eur": 20,
+  "updated_at": "2027-01-02T03:50:26Z",
+  "picks": [
+    {
+      "order": 1,
+      "ticker": "MU",
+      "okx_symbol": "xMU",
+      "status": "🟢 Plná sleva",
+      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+    },
+    {
+      "order": 2,
+      "ticker": "SNDK",
+      "okx_symbol": "xSNDK",
+      "status": "🟢 Plná sleva",
+      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+    },
+    {
+      "order": 3,
+      "ticker": "NVDA",
+      "okx_symbol": "xNVDA",
+      "status": "🟢 Plná sleva",
+      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+    },
+    {
+      "order": 4,
+      "ticker": "VRT",
+      "okx_symbol": "xVRT",
+      "status": "🟢 Plná sleva",
+      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+    },
+    {
+      "order": 5,
+      "ticker": "HOOD",
+      "okx_symbol": "xHOOD",
+      "status": "🟢 Plná sleva",
+      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+    }
+  ]
+}
