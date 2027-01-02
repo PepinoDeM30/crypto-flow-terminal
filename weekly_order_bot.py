@@ -1,9 +1,10 @@
 """Pondělní nákupní rozkaz do Telegramu (GitHub Actions — čistý Python bez Gemini a bez OKX Trade API).
 
 Každé pondělí v 16:15 CET (15:15 UTC) načte monthly_plan.json, vybere akcii pro aktuální
-týden v měsíci (1.–5. pondělí; při menším počtu položek točí cyklicky), ověří živou cenu,
-propad od 52T High a případné Earnings v příštích 4 dnech z yfinance a odešle krátký akční
-rozkaz pro ruční Rychlý nákup na OKX za EUR / ZEN CZK.
+týden v měsíci (1.–5. pondělí; při menším počtu položek točí cyklicky), stáhne z yfinance
+živou cenu, propad od 52T High, kontrolu Earnings do 4 dnů i klíčový fundament
+(Fwd P/E, FCF, Hotovost/Dluh, Růst tržeb YoY, Hrubá a Provozní marže) a odešle krátký
+akční rozkaz se sekcí '📊 PROČ DNES KUPUJI (TA + FUNDAMENT)' pro ruční Rychlý nákup na OKX.
 
 Pokud monthly_plan.json neexistuje nebo je ze staršího měsíce, pošle do Telegramu upozornění
 a jako orientační zálohu ukáže Top 3 nejhlubší propady od 52T High z yfinance.
@@ -42,8 +43,10 @@ from fundamental_agent import (
     WATCHLIST_SPECS,
     fetch_ticker_hard_metrics,
     fetch_watchlist_hard_metrics,
+    fmt_cash_vs_debt_cs,
     fmt_pct_cs,
     fmt_pe_cs,
+    fmt_usd_billions_cs,
     fmt_usd_price_cs,
     normalize_stock_ticker,
     split_telegram_messages,
@@ -54,6 +57,13 @@ MONTHLY_PLAN_FILE = Path(__file__).resolve().parent / "monthly_plan.json"
 DEFAULT_WEEKLY_BUDGET_EUR = 20
 EARNINGS_WARN_DAYS = 4
 TELEGRAM_SAFE_LIMIT = 3850
+
+GENERIC_PLAN_REASONS: set[str] = {
+    "vybráno dle měsíčního 12m/monthly akumulačního plánu.",
+    "vybráno dle měsíčního akumulačního plánu.",
+    "vybrano dle mesicniho 12m/monthly akumulacniho planu.",
+    "vybrano dle mesicniho akumulacniho planu.",
+}
 
 MONTH_NAMES_CS: dict[int, str] = {
     1: "Leden",
@@ -154,6 +164,105 @@ def _format_budget_eur(val: Any) -> str:
     return f"{num:.2f}".replace(".", ",") + " EUR"
 
 
+def _format_cash_debt_with_ratio(cash: Any, debt: Any) -> str:
+    base = fmt_cash_vs_debt_cs(cash, debt)
+    c_num = _safe_opt_float(cash)
+    d_num = _safe_opt_float(debt)
+    if c_num is not None and d_num is not None:
+        if d_num > 1e-6:
+            ratio = c_num / d_num
+            ratio_s = f"{ratio:.2f}".replace(".", ",")
+            return f"{base} (poměr {ratio_s}×)"
+        if abs(d_num) <= 1e-6:
+            return f"{base} (bez dluhu)"
+    return base
+
+
+def _resolve_ta_reason(
+    raw_reason: str,
+    status_s: str,
+    metrics: dict[str, Any],
+) -> str:
+    """Vrátí konkrétní důvod z plánu; pokud chybí nebo je jen obecná šablona, sestaví faktický popis."""
+    cleaned = str(raw_reason or "").strip()
+    if cleaned and cleaned.lower() not in GENERIC_PLAN_REASONS:
+        return cleaned
+
+    dd = _safe_opt_float(metrics.get("pct_from_52w_high"))
+    status_part = f" ({status_s})" if status_s else ""
+    if dd is not None:
+        dd_s = fmt_pct_cs(dd, decimals=1, signed=True)
+        if dd <= -25.0:
+            return f"Hluboký bear-market drawdown {dd_s} od 52T High{status_part} — silná akumulační sleva."
+        if dd <= -12.0:
+            return f"Korekce {dd_s} od 52T High{status_part} — akumulace pod maximy bez honby za breakoutem."
+        return f"Pozice {dd_s} od 52T High{status_part} dle pořadí měsíčního 12M/Monthly plánu."
+    return f"Zařazeno do měsíčního 12M/Monthly akumulačního plánu{status_part} pro dlouhodobé budování pozice."
+
+
+def _evaluate_value_trap_survival(metrics: dict[str, Any]) -> str:
+    """Deterministický test kvality bilance proti Value Trapu (bez Gemini API, bezpečný pro None/NaN)."""
+    fcf = _safe_opt_float(metrics.get("free_cash_flow"))
+    cash = _safe_opt_float(metrics.get("total_cash"))
+    debt = _safe_opt_float(metrics.get("total_debt"))
+    rev_yoy = _safe_opt_float(metrics.get("revenue_growth_yoy"))
+    op_m = _safe_opt_float(metrics.get("operating_margin"))
+    gross_m = _safe_opt_float(metrics.get("gross_margin"))
+
+    positives: list[str] = []
+    warnings: list[str] = []
+    observed = 0
+
+    if fcf is not None:
+        observed += 1
+        if fcf > 0:
+            positives.append("kladné FCF")
+        elif fcf < 0:
+            warnings.append("záporné FCF")
+
+    if cash is not None and debt is not None:
+        observed += 1
+        if debt <= 1e-6 or cash >= debt:
+            positives.append("čistá hotovost (Cash ≥ Dluh)")
+        elif cash / debt < 0.35:
+            warnings.append("vyšší dluh vůči hotovosti")
+
+    if rev_yoy is not None:
+        observed += 1
+        if rev_yoy >= 10.0:
+            positives.append("silný růst tržeb")
+        elif rev_yoy > 0.0:
+            positives.append("rostoucí tržby")
+        elif rev_yoy <= -5.0:
+            warnings.append("pokles tržeb YoY")
+
+    if op_m is not None:
+        observed += 1
+        if op_m >= 15.0:
+            positives.append("vysoká provozní marže")
+        elif op_m < 0.0:
+            warnings.append("záporná provozní marže")
+    elif gross_m is not None:
+        observed += 1
+        if gross_m >= 45.0:
+            positives.append("silná hrubá marže")
+
+    if observed == 0:
+        return "ℹ️ Omezená historie finančních výkazů (např. nové IPO) — bilanci ověř v aplikaci."
+
+    if not warnings and len(positives) >= 2:
+        return f"✅ Silný test přežití ({', '.join(positives[:3])}) — nízké riziko Value Trapu."
+    if len(warnings) >= 2:
+        return f"⚠️ Zvýšené riziko Value Trapu ({', '.join(warnings[:2])}) — drž disciplinovaně malou pozici."
+    if warnings and positives:
+        return f"🟡 Smíšená bilance (plus: {', '.join(positives[:2]}; pozor: {warnings[0]})."
+    if warnings:
+        return f"🟡 Zvýšená opatrnost ({warnings[0]}) — sleduj vývoj cashflow a marží."
+    if positives:
+        return f"✅ Zdravý fundamentální základ ({', '.join(positives[:2])})."
+    return "🟡 Stabilní neutrální bilance bez výrazných varovných signálů."
+
+
 def load_monthly_plan() -> tuple[dict[str, Any] | None, str]:
     """Načte monthly_plan.json z kořene repozitáře. Vrátí (plan_dict | None, reason_if_missing)."""
     if not MONTHLY_PLAN_FILE.is_file():
@@ -185,11 +294,19 @@ def build_planned_order_html(
     okx_sym = str(pick.get("okx_symbol") or ticker_to_okx_symbol(ticker)).strip()
     budget_s = _format_budget_eur(plan.get("weekly_budget_eur", DEFAULT_WEEKLY_BUDGET_EUR))
     status_s = str(pick.get("status", "") or "").strip()
-    reason_s = str(pick.get("reason", "") or "Vybráno dle měsíčního akumulačního plánu.").strip()
+    ta_reason_s = _resolve_ta_reason(str(pick.get("reason", "") or ""), status_s, metrics)
 
     price_s = fmt_usd_price_cs(metrics.get("price"))
     from_high_s = fmt_pct_cs(metrics.get("pct_from_52w_high"), decimals=1, signed=True)
     ern_line = _format_earnings_check(metrics)
+
+    fwd_pe_s = fmt_pe_cs(metrics.get("forward_pe"))
+    rev_yoy_s = fmt_pct_cs(metrics.get("revenue_growth_yoy"), decimals=1, signed=True)
+    gross_m_s = fmt_pct_cs(metrics.get("gross_margin"), decimals=1, signed=False)
+    oper_m_s = fmt_pct_cs(metrics.get("operating_margin"), decimals=1, signed=False)
+    fcf_s = fmt_usd_billions_cs(metrics.get("free_cash_flow"))
+    cash_debt_s = _format_cash_debt_with_ratio(metrics.get("total_cash"), metrics.get("total_debt"))
+    survival_line = _evaluate_value_trap_survival(metrics)
 
     status_tag = f" • {html_escape(status_s, quote=False)}" if status_s else ""
 
@@ -200,8 +317,17 @@ def build_planned_order_html(
         f"— OKX Rychlý nákup: <code>{html_escape(okx_sym, quote=False)}</code>{status_tag}",
         f"• <b>Částka:</b> <b>{html_escape(budget_s, quote=False)}</b> (EUR zůstatek nebo ZEN CZK)",
         f"• <b>Cena:</b> <b>{html_escape(price_s, quote=False)}</b> ({html_escape(from_high_s, quote=False)} od 52T High)",
-        f"• <b>Důvod z měsíčního plánu:</b> {html_escape(reason_s, quote=False)}",
         f"• <b>Earnings kontrola:</b> {ern_line}",
+        "",
+        "<b>📊 PROČ DNES KUPUJI (TA + FUNDAMENT)</b>",
+        f"• <b>TA / Akumulace:</b> {html_escape(ta_reason_s, quote=False)}",
+        f"• <b>Valuace &amp; Růst:</b> Fwd P/E <b>{html_escape(fwd_pe_s, quote=False)}</b> | "
+        f"Tržby YoY <b>{html_escape(rev_yoy_s, quote=False)}</b>",
+        f"• <b>Marže:</b> Hrubá <b>{html_escape(gross_m_s, quote=False)}</b> | "
+        f"Provozní <b>{html_escape(oper_m_s, quote=False)}</b>",
+        f"• <b>Cashflow &amp; Bilance:</b> FCF <b>{html_escape(fcf_s, quote=False)}</b> | "
+        f"Hotovost/Dluh <b>{html_escape(cash_debt_s, quote=False)}</b>",
+        f"• <b>Test přežití:</b> {html_escape(survival_line, quote=False)}",
     ]
     return "\n".join(lines)
 

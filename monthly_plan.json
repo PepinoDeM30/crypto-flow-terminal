@@ -1,42 +1,42 @@
 {
   "month": "2027-01",
   "weekly_budget_eur": 20,
-  "updated_at": "2027-01-02T03:50:26Z",
+  "updated_at": "2027-01-02T07:05:00Z",
   "picks": [
     {
       "order": 1,
       "ticker": "MU",
       "okx_symbol": "xMU",
       "status": "🟢 Plná sleva",
-      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+      "reason": "Hluboký bear-market pullback k HTF Monthly podpoře / FVG; klíčový dodavatel HBM pamětí pro AI datacentra v cyklické slevě."
     },
     {
       "order": 2,
       "ticker": "SNDK",
       "okx_symbol": "xSNDK",
       "status": "🟢 Plná sleva",
-      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+      "reason": "Výrazný drawdown v akumulační zóně pod Monthly rezistencí; čistý NAND/flash spin-off s dlouhodobou expozicí na AI úložiště."
     },
     {
       "order": 3,
       "ticker": "NVDA",
       "okx_symbol": "xNVDA",
       "status": "🟢 Plná sleva",
-      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+      "reason": "Korekce k HTF likviditě a Monthly podpoře (mimo breakout); dominantní AI infrastruktura se špičkovými maržemi a FCF."
     },
     {
       "order": 4,
       "ticker": "VRT",
       "okx_symbol": "xVRT",
       "status": "🟢 Plná sleva",
-      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+      "reason": "Hlubší pullback od maxim k HTF akumulační zóně; strukturální lídr chlazení a napájení AI datacenter se silným backlogem."
     },
     {
       "order": 5,
       "ticker": "HOOD",
       "okx_symbol": "xHOOD",
       "status": "🟢 Plná sleva",
-      "reason": "Vybráno dle měsíčního 12M/Monthly akumulačního plánu."
+      "reason": "Korekce od 52T High bez známek breakoutu; rostoucí aktiva pod správou a ziskový fintech model pro další cyklus."
     }
   ]
 }

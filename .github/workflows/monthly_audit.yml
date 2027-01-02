@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   run-monthly-audit:
@@ -34,3 +34,15 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python monthly_audit.py
+
+      - name: Uložení audit_history.json na main (pokud se změnil)
+        run: |
+          if [ -f audit_history.json ] && [ -n "$(git status --porcelain -- audit_history.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- audit_history.json
+            git commit -m "Update monthly audit history snapshot"
+            git push origin HEAD:main
+          else
+            echo "Žádná změna v audit_history.json — nic necommituji."
+          fi
